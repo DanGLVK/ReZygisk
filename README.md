@@ -37,6 +37,8 @@ This fork treats the tracer as a boot-time tool:
 
 What this fixes: the device no longer carries a permanent root tracer/monitor process and its control surface just to keep Zygisk alive. The trade-off is explicit: if a Zygote is restarted, Zygisk is not re-injected until the next reboot.
 
+In Duck Detector this is the **Zygisk** card's **init ptrace (I/O)** and **zygote ptrace (I/O)** checks — the “calibrated init or zygote ptrace I/O evidence” strong signal. While the monitor is attached, `init` and the app's parent Zygote are traced; after the detach there is no traced `init` or Zygote for those probes to calibrate against. The app's own `TracerPid` is unaffected either way, because the tracer targets `init` and the Zygotes, not the app process.
+
 ### Zygote heap cleaner
 
 The platform zygote parses every app-start command in Java. Each argument becomes a `java.lang.String` in the zygote's heap (`--package-name=…`, `--nice-name=…`, `--app-data-dir=…`, `--seinfo=…`, `--invoke-with`, …). After the fork those strings are garbage, but the zygote rarely collects them, and every later child inherits the zygote's Java heap through copy-on-write. A freshly bound isolated process — or any app that can take a heap dump — can therefore read the launch arguments of processes it never launched.
@@ -44,6 +46,8 @@ The platform zygote parses every app-start command in Java. Each argument become
 The cleaner captures the complete argument strings as they are parsed and, once the fork command has been fully handled, resolves the corresponding `String` objects through the loaded `libart.so` and zeroes their inline value bytes. It deliberately does **not** change `String.count`: ART's HPROF heap walker derives the object size from that field, so shortening it makes the walker step into the inline value and crash the dump. The value is blanked while the object shape, length and HPROF record stay valid.
 
 What this fixes: launch arguments are gone from the parent zygote's heap for every later child, not just hidden from a package-name filter. The launched process keeps its own copy (taken at `fork()`), so normal process startup is unchanged. If the ART layout or symbols are not available the cleaner disables itself instead of guessing; the fallback is the old, unscrubbed behaviour.
+
+In Duck Detector this is the **Zygote heap residue** card, specifically the **Startup argument matching** method. That method reads complete `--package-name=`, `--nice-name=` and `--app-data-dir=` strings from a fresh isolated process's HPROF and reports them as an `Argument trace`. Before the cleaner, the card listed the KernelSU manager package from the inherited zygote heap; after it, the same card reports `Startup argument strings: 0` and `Traces: Inconclusive`. The cleaner also defeats any other heap-dump based reading of those launch arguments, not only this card's catalog.
 
 ## Dependencies
 
