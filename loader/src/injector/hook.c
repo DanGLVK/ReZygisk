@@ -204,7 +204,16 @@ static void jni_hook_list_add(const char *class_name, JNINativeMethod *methods, 
            is non-0, or in other words, if we (libzygisk.so) already forked.
 */
 DCL_HOOK_FUNC(int, fork) {
-  return (g_ctx && g_ctx->pid >= 0) ? g_ctx->pid : old_fork();
+  if (g_ctx && g_ctx->pid >= 0) return g_ctx->pid;
+
+  int pid = old_fork();
+
+  /* Forks taken outside the instrumented Zygote hooks (the USAP nativeForkApp path) must
+     still mark their child before it can parse a command, or it inherits the server state. */
+  if (pid == 0) rz_zygote_args_set_child(true);
+  else if (pid > 0) rz_zygote_args_set_child(false);
+
+  return pid;
 }
 
 /* INFO: file_path is a std::string in the actual class. We represent it as opaque bytes. */
@@ -966,6 +975,8 @@ static void rz_fork_pre(struct zygisk_context *ctx) {
   */
   sigmask(SIG_BLOCK, SIGCHLD);
   ctx->pid = old_fork();
+  if (ctx->pid == 0) rz_zygote_args_set_child(true);
+  else if (ctx->pid > 0) rz_zygote_args_set_child(false);
   if (ctx->pid != 0 || FLAG_GET(ctx, SKIP_FD_SANITIZATION)) return;
 
   /* INFO: Record all open fds */
@@ -1316,11 +1327,9 @@ static void rz_nativeForkAndSpecialize_post(struct zygisk_context *ctx) {
     LOGV("post forkAndSpecialize [%s]", ctx->process);
     rz_app_specialize_post(ctx);
 
-    /* An AppZygote child becomes another zygote server and must scrub its own children.
-       A normal application/USAP child only drops the inherited references. */
-    const bool child_zygote =
-      ctx->args.app->is_child_zygote && *ctx->args.app->is_child_zygote;
-    rz_zygote_args_set_child(!child_zygote);
+    /* Every child, including an AppZygote, is unhooked and unmapped by rz_cleanup().
+       It therefore has no scrub to run and must keep its own copy for handleChildProc(). */
+    rz_zygote_args_set_child(true);
     rz_zygote_args_clear(ctx->env);
   } else if (ctx->pid > 0) {
     rz_zygote_args_set_child(false);
@@ -1328,7 +1337,8 @@ static void rz_nativeForkAndSpecialize_post(struct zygisk_context *ctx) {
        pre-fork/post-fork critical region.  Never run JNI string writes here. */
   } else {
     rz_zygote_args_set_child(false);
-    rz_zygote_args_clear(ctx->env);
+    /* A failed fork leaves no child.  Keep the stash so the next getCount()/freeNativeBuffer()
+       can still scrub the parent's copy instead of dropping it here. */
   }
 
   rz_fork_post(ctx);

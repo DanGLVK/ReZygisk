@@ -31,7 +31,7 @@
  * original size, the HPROF record keeps its original shape, and the scanner simply sees an
  * all-NUL value array.
  *
- * Object layout on 64-bit (32-bit is the same minus the 4-byte gap):
+ * Object layout (mirror::Object is 8 bytes on both 32-bit and 64-bit):
  *   offset 0    Object header (8)
  *   offset 8    count (4)
  *   offset 12   hash (4)
@@ -79,11 +79,17 @@ static void resolve_art_symbols(void) {
     if (!art_plti_ready) {
       LOGW("Zygote arg scrub: plti_add_lib(libart.so) failed");
 
+      plti_deinit(&art_plti);
+
       return;
     }
   }
 
-  if (!art_plti_ready) return;
+  if (!art_plti_ready) {
+    plti_deinit(&art_plti);
+
+    return;
+  }
 
   if (!art_thread_current) {
     art_thread_current = (thread_current_fn)plti_find_symbol(
@@ -94,6 +100,10 @@ static void resolve_art_symbols(void) {
       &art_plti, "libart.so", "_ZNK3art6Thread19DecodeGlobalJObjectEP8_jobject");
   }
 
+  /* The resolved addresses stay valid after the ELF image is freed. */
+  plti_deinit(&art_plti);
+  art_plti_ready = false;
+
   if (art_thread_current && art_decode_global) {
     LOGI("Zygote arg scrub: ART object decode symbols resolved from libart.so");
   }
@@ -101,6 +111,7 @@ static void resolve_art_symbols(void) {
 
 static jfieldID string_count_field = NULL;
 static bool compact_strings = false;
+static bool scrub_ready = false;
 static bool init_attempted = false;
 static bool stash_overflow_logged = false;
 static bool stash_logged_once = false;
@@ -167,15 +178,18 @@ void rz_zygote_args_init(JNIEnv *env) {
     return;
   }
 
-  string_count_field = count_field;
-
   jfieldID compact_field = (*env)->GetStaticFieldID(env, string_class, "COMPACT_STRINGS", "Z");
-  if (compact_field) {
-    compact_strings = (*env)->GetStaticBooleanField(env, string_class, compact_field) == JNI_TRUE;
-  } else {
+  if (!compact_field) {
     (*env)->ExceptionClear(env);
-    compact_strings = false;
+
+    LOGW("Zygote arg scrub: COMPACT_STRINGS is unavailable, scrub disabled");
+
+    (*env)->DeleteLocalRef(env, string_class);
+
+    return;
   }
+
+  compact_strings = (*env)->GetStaticBooleanField(env, string_class, compact_field) == JNI_TRUE;
 
   (*env)->DeleteLocalRef(env, string_class);
 
@@ -186,6 +200,11 @@ void rz_zygote_args_init(JNIEnv *env) {
 
     return;
   }
+
+  /* Publish the layout only after every prerequisite resolved.  Until then the scrub and
+     the stash stay disabled, so a failed init cannot leave state that looks usable. */
+  string_count_field = count_field;
+  scrub_ready = true;
 
   LOGI("Zygote arg scrub active (inline value, compact=%s)", compact_strings ? "on" : "off");
 }
@@ -198,7 +217,10 @@ void rz_zygote_args_init(JNIEnv *env) {
  * are overwritten with NUL; count, hash and object size are left exactly as ART wrote them.
  */
 void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
-  if (!env || !arg || !string_count_field || !art_thread_current || !art_decode_global) return;
+  if (!env || !arg || !scrub_ready || !string_count_field || !art_thread_current ||
+      !art_decode_global) {
+    return;
+  }
 
   jint count = (*env)->GetIntField(env, arg, string_count_field);
   if ((*env)->ExceptionCheck(env)) {
@@ -207,10 +229,13 @@ void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
     return;
   }
 
-  const bool compressed = compact_strings && (count & 1);
-  /* With COMPACT_STRINGS the count is always packed (length << 1 | flag); the flag is 0 for
-     an uncompressed string, so shift regardless.  Without compression it is the length. */
-  const jint length = compact_strings ? (count >> 1) : count;
+  /* string.h: StringCompressionFlag::kCompressed == 0, kUncompressed == 1;
+     IsCompressed(count) is (count & 1u) == 0.  The bit is inverted from what the name
+     suggests, so the comparison is explicit. */
+  const bool compressed = compact_strings && ((count & 1u) == 0);
+  /* With COMPACT_STRINGS the count is always packed (length << 1 | flag), so shift
+     regardless of the flag; without compression it is the length. */
+  const jint length = compact_strings ? (jint)((uint32_t)count >> 1) : count;
 
   if (!diag_logged) {
     diag_logged = true;
@@ -219,6 +244,15 @@ void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
   }
 
   if (length <= 0) return;
+
+  /* Refuse to write if the packed count disagrees with the runtime's own length; a layout
+     change must disable the scrub, not turn into an overrun. */
+  jint java_length = (*env)->GetStringLength(env, arg);
+  if ((*env)->ExceptionCheck(env) || java_length != length) {
+    (*env)->ExceptionClear(env);
+
+    return;
+  }
 
   void *thread = art_thread_current();
   if (!thread) return;
@@ -242,26 +276,6 @@ void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
   }
 }
 
-/* Same as above, for each String element of a Java array (pkg-data-info and similar lists). */
-void rz_zygote_args_scrub_string_array(JNIEnv *env, jobjectArray array) {
-  if (!env || !array) return;
-
-  jsize length = (*env)->GetArrayLength(env, array);
-  for (jsize i = 0; i < length; i++) {
-    jstring value = (jstring)(*env)->GetObjectArrayElement(env, array, i);
-    if (value) {
-      rz_zygote_args_scrub_string(env, value);
-      (*env)->DeleteLocalRef(env, value);
-    }
-
-    if ((*env)->ExceptionCheck(env)) {
-      (*env)->ExceptionClear(env);
-
-      return;
-    }
-  }
-}
-
 /*
  * Keep an argument alive until its command is finished.
  *
@@ -271,6 +285,9 @@ void rz_zygote_args_scrub_string_array(JNIEnv *env, jobjectArray array) {
  */
 void rz_zygote_args_stash(JNIEnv *env, jstring arg) {
   if (!env || !arg) return;
+
+  /* Nothing to scrub, or a forked child (its copy is private and still in use). */
+  if (!scrub_ready || zygote_args_is_child) return;
 
   if (zygote_arg_count >= ZYGOTE_ARGS_MAX) {
     if (!stash_overflow_logged) {

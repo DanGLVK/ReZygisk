@@ -2,6 +2,7 @@
 #define ZYGOTE_ARGS_H
 
 #include <jni.h>
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -48,9 +49,10 @@ void rz_zygote_args_begin_fork(void);
 
 /*
  * Record whether the current process is a forked child (app, USAP, system_server) rather than
- * a zygote server.  A child must never scrub the shared strings: it still reads
+ * the platform zygote.  A child must never scrub the shared strings: it still reads
  * mRemainingArgs() and the parsed values after the fork, and its COW copy is private anyway.
- * An AppZygote child is itself a zygote server and is therefore recorded as not-a-child.
+ * An AppZygote child is unhooked and unmapped by the loader like any other child, so it is
+ * treated as a child too and does not scrub its own children.
  */
 void rz_zygote_args_set_child(bool child);
 
@@ -74,6 +76,10 @@ void rz_zygote_args_finish_command(JNIEnv *env);
  * Only the parent zygote calls this.  It resolves each String object and blanks its inline
  * value bytes while leaving the object's count and size intact (see zygote_args.c for why
  * changing the count corrupts ART's HPROF heap walk).
+ *
+ * WARNING: the object pointer comes from Thread::DecodeGlobalJObject() and the write is not
+ * protected by the ART mutator lock.  Treat this as a test feature until a safe runtime
+ * entry point exists; see the review notes in the repository.
  */
 void rz_zygote_args_scrub(JNIEnv *env);
 
@@ -87,9 +93,6 @@ void rz_zygote_args_clear(JNIEnv *env);
  * It is a no-op when the String layout was not resolved or the argument is empty.
  */
 void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg);
-
-/* Blank every String in an array (parsed values such as the pkg-data-info lists). */
-void rz_zygote_args_scrub_string_array(JNIEnv *env, jobjectArray array);
 
 #ifdef __cplusplus
 }
