@@ -1,4 +1,3 @@
-#include <dlfcn.h>
 #include <jni.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -6,7 +5,6 @@
 #include <unistd.h>
 
 #include "logging.h"
-#include "plti.h"
 
 #include "zygote_args.h"
 
@@ -14,100 +12,38 @@
 #define ZYGOTE_ARGS_MAX 256
 
 /*
- * Why the inline value and not the count
+ * Why the scrub is temporary-count based and not a raw heap write
  *
  * ART stores a String's characters inline in the object (mirror::String::value_), not in a
  * Java array.  The dex class only exposes the packed "count" field:
  *   length     = count >> 1
- *   compressed = count & 1        (when COMPACT_STRINGS is enabled)
+ *   compressed = count & 1        (StringCompressionFlag::kCompressed == 0)
  * and ART's HPROF writer emits the inline bytes as a synthetic primitive array.
  *
- * The obvious cleanup, setting count to 0, is wrong: the heap walker computes
- * String::SizeOf() from count, so a shorter count makes it advance only part of the
- * object, land inside the inline value and treat arbitrary bytes as a class pointer.
- * That crashes HPROF (and with it any heap dump, including an isolated service's).
+ * Setting count to 0 is wrong: the heap walker computes String::SizeOf() from count, so a
+ * shorter count makes it advance only part of the object, land inside the inline value and
+ * treat arbitrary bytes as a class pointer.  That crashes HPROF (tombstone evidence).
  *
- * So count stays untouched and only the value bytes are zeroed.  The object keeps its
- * original size, the HPROF record keeps its original shape, and the scanner simply sees an
- * all-NUL value array.
+ * Reading or writing the inline value through ART's object pointer requires the mutator
+ * lock and moving-GC protection, which an injected NDK library cannot obtain safely
+ * across Android 12-17.  GetStringCritical() is the JNI entry that does provide that:
+ * it disables moving GC / thread flip and returns the inline pointer -- but only for an
+ * *uncompressed* String.  For compressed strings it copies.
  *
- * Object layout (mirror::Object is 8 bytes on both 32-bit and 64-bit):
- *   offset 0    Object header (8)
- *   offset 8    count (4)
- *   offset 12   hash (4)
- *   offset 16   inline value
- * The offset is fixed by mirror::String's field order, which is audited for Android 12-17.
+ * So a compressed String is briefly re-tagged as uncompressed with:
+ *   fake_length = ceil(length / 2)
+ *   fake_count  = (fake_length << 1) | kUncompressed
+ * String::SizeOf() then reports RoundUp(16 + 2 * fake_length, 8), which equals the
+ * original RoundUp(16 + length, 8) for every length, so the object size and the HPROF
+ * record shape stay valid even during the window.  GetStringCritical() then returns the
+ * inline pointer, the bytes are zeroed, ReleaseStringCritical() drops the GC guard (while
+ * the count is still uncompressed, so it can decrement), and only then is the original
+ * count restored.
  *
- * If the ART symbols are unavailable the scrub stays disabled; it never falls back to
- * changing the count.
+ * If the runtime still returns a copy (is_copy != JNI_FALSE), the string is left intact,
+ * the copy is released, the count is restored, and the scrub disables itself instead of
+ * guessing.
  */
-#define STRING_VALUE_OFFSET 16
-
-typedef void *(*thread_current_fn)(void);
-typedef void *(*thread_decode_global_fn)(const void *, jobject);
-
-static thread_current_fn art_thread_current = NULL;
-static thread_decode_global_fn art_decode_global = NULL;
-
-static struct plti art_plti;
-static bool art_plti_attempted = false;
-static bool art_plti_ready = false;
-
-/*
- * Resolve art::Thread::CurrentFromGdb() and art::Thread::DecodeGlobalJObject().
- *
- * dlsym(RTLD_DEFAULT) does not see libart.so from the injected loader's lookup scope, so the
- * second attempt goes through PLTI: it parses the already-mapped libart.so from
- * dl_iterate_phdr (no second copy is dlopen'ed) and reads the symbols from its .dynsym.
- */
-static void resolve_art_symbols(void) {
-  if (!art_thread_current) {
-    art_thread_current = (thread_current_fn)dlsym(RTLD_DEFAULT, "_ZN3art6Thread14CurrentFromGdbEv");
-  }
-  if (!art_decode_global) {
-    art_decode_global = (thread_decode_global_fn)dlsym(
-      RTLD_DEFAULT, "_ZNK3art6Thread19DecodeGlobalJObjectEP8_jobject");
-  }
-
-  if (art_thread_current && art_decode_global) return;
-
-  if (!art_plti_attempted) {
-    art_plti_attempted = true;
-
-    plti_init(&art_plti);
-    art_plti_ready = plti_add_lib(&art_plti, "libart.so");
-    if (!art_plti_ready) {
-      LOGW("Zygote arg scrub: plti_add_lib(libart.so) failed");
-
-      plti_deinit(&art_plti);
-
-      return;
-    }
-  }
-
-  if (!art_plti_ready) {
-    plti_deinit(&art_plti);
-
-    return;
-  }
-
-  if (!art_thread_current) {
-    art_thread_current = (thread_current_fn)plti_find_symbol(
-      &art_plti, "libart.so", "_ZN3art6Thread14CurrentFromGdbEv");
-  }
-  if (!art_decode_global) {
-    art_decode_global = (thread_decode_global_fn)plti_find_symbol(
-      &art_plti, "libart.so", "_ZNK3art6Thread19DecodeGlobalJObjectEP8_jobject");
-  }
-
-  /* The resolved addresses stay valid after the ELF image is freed. */
-  plti_deinit(&art_plti);
-  art_plti_ready = false;
-
-  if (art_thread_current && art_decode_global) {
-    LOGI("Zygote arg scrub: ART object decode symbols resolved from libart.so");
-  }
-}
 
 static jfieldID string_count_field = NULL;
 static bool compact_strings = false;
@@ -117,6 +53,7 @@ static bool stash_overflow_logged = false;
 static bool stash_logged_once = false;
 static bool zero_logged_once = false;
 static bool summary_logged_once = false;
+static bool copy_logged_once = false;
 static bool diag_logged = false;
 static unsigned scrub_events = 0;
 static unsigned zeroed_strings = 0;
@@ -151,8 +88,8 @@ void rz_zygote_args_finish_command(JNIEnv *env) {
 }
 
 /*
- * Resolve what the scrub needs: the packed count field, whether strings are compressed, and
- * the ART entry points.  Anything missing disables the scrub rather than risking a guess.
+ * Resolve what the scrub needs: the packed count field and whether strings are compressed.
+ * Anything missing disables the scrub rather than risking a guess.
  */
 void rz_zygote_args_init(JNIEnv *env) {
   if (init_attempted) return;
@@ -193,54 +130,45 @@ void rz_zygote_args_init(JNIEnv *env) {
 
   (*env)->DeleteLocalRef(env, string_class);
 
-  resolve_art_symbols();
-
-  if (!art_thread_current || !art_decode_global) {
-    LOGW("Zygote arg scrub: ART object decode symbols are unavailable, scrub disabled");
-
-    return;
-  }
-
   /* Publish the layout only after every prerequisite resolved.  Until then the scrub and
      the stash stay disabled, so a failed init cannot leave state that looks usable. */
   string_count_field = count_field;
   scrub_ready = true;
 
-  LOGI("Zygote arg scrub active (inline value, compact=%s)", compact_strings ? "on" : "off");
+  LOGI("Zygote arg scrub active (temporary count, compact=%s)", compact_strings ? "on" : "off");
 }
 
 /*
- * Blank one argument's inline value.
+ * Zero one argument's inline value.
  *
- * The argument String must be reachable: callers pass the stashed global references, or
- * elements of a Java array.  The object pointer is obtained through ART and the value bytes
- * are overwritten with NUL; count, hash and object size are left exactly as ART wrote them.
+ * The @p arg is a stashed global reference.  The sequence is:
+ *   1. read count and the runtime length; reject empty or inconsistent strings;
+ *   2. for a compressed string, re-tag it as uncompressed with a length whose SizeOf()
+ *      matches the original object size;
+ *   3. GetStringCritical() to pin the inline value and disable moving GC;
+ *   4. zero it, release the critical section, restore the original count;
+ *   5. if the runtime returned a copy anyway, disable the scrub (no write happened).
  */
 void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
-  if (!env || !arg || !scrub_ready || !string_count_field || !art_thread_current ||
-      !art_decode_global) {
-    return;
-  }
+  if (!env || !arg || !scrub_ready || !string_count_field) return;
 
-  jint count = (*env)->GetIntField(env, arg, string_count_field);
+  jint original_count = (*env)->GetIntField(env, arg, string_count_field);
   if ((*env)->ExceptionCheck(env)) {
     (*env)->ExceptionClear(env);
 
     return;
   }
 
-  /* string.h: StringCompressionFlag::kCompressed == 0, kUncompressed == 1;
-     IsCompressed(count) is (count & 1u) == 0.  The bit is inverted from what the name
-     suggests, so the comparison is explicit. */
-  const bool compressed = compact_strings && ((count & 1u) == 0);
+  const bool originally_compressed = compact_strings && ((original_count & 1u) == 0);
   /* With COMPACT_STRINGS the count is always packed (length << 1 | flag), so shift
      regardless of the flag; without compression it is the length. */
-  const jint length = compact_strings ? (jint)((uint32_t)count >> 1) : count;
+  const jint length =
+    compact_strings ? (jint)((uint32_t)original_count >> 1) : original_count;
 
   if (!diag_logged) {
     diag_logged = true;
     LOGI("Zygote arg scrub diag: count=%d compact=%d compressed=%d length=%d",
-         count, compact_strings, compressed, length);
+         original_count, compact_strings, originally_compressed, length);
   }
 
   if (length <= 0) return;
@@ -254,25 +182,68 @@ void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
     return;
   }
 
-  void *thread = art_thread_current();
-  if (!thread) return;
+  jboolean is_copy = JNI_TRUE;
+  const jchar *chars = NULL;
+  size_t bytes = 0;
 
-  void *object = art_decode_global(thread, arg);
-  if (!object) return;
+  if (originally_compressed) {
+    /* Re-tag as uncompressed with ceil(length / 2) UTF-16 units.  The object size reported
+       by String::SizeOf() is unchanged (the +1 for an odd length is swallowed by the
+       8-byte alignment), so a concurrent heap walk sees the same bounds. */
+    const jint fake_length = (jint)(((uint32_t)length + 1u) >> 1);
+    const jint fake_count = (jint)(((uint32_t)fake_length << 1) | 1u);
 
-  /* The String data is compressed bytes or UTF-16 units depending on its coder.  The length
-     above is exact for this string, so the write stays inside the inline value. */
-  const size_t bytes = compressed ? (size_t)length : (size_t)length * sizeof(jchar);
+    (*env)->SetIntField(env, arg, string_count_field, fake_count);
+    if ((*env)->ExceptionCheck(env)) {
+      (*env)->ExceptionClear(env);
 
-  /* count is intentionally untouched: HPROF's heap walker derives the object size from it,
-     and the value array is simply all NUL afterwards. */
-  memset((uint8_t *)object + STRING_VALUE_OFFSET, 0, bytes);
-  zeroed_strings++;
+      return;
+    }
 
-  if (!zero_logged_once) {
-    zero_logged_once = true;
-    LOGI("Zygote arg scrub: zeroed first argument in place (count=%d, bytes=%zu, pid=%d)",
-         count, bytes, (int)getpid());
+    bytes = (size_t)fake_length * sizeof(jchar);
+    chars = (*env)->GetStringCritical(env, arg, &is_copy);
+    if (chars) {
+      if (is_copy == JNI_FALSE) memset((void *)chars, 0, bytes);
+
+      /* Release while the count is still uncompressed: ReleaseStringCritical re-reads
+         IsCompressed() to decide whether to drop the moving-GC guard, and it would also
+         delete[] the inline pointer if the count were already back to compressed. */
+      (*env)->ReleaseStringCritical(env, arg, chars);
+    }
+
+    (*env)->SetIntField(env, arg, string_count_field, original_count);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+  } else {
+    bytes = (size_t)length * sizeof(jchar);
+    chars = (*env)->GetStringCritical(env, arg, &is_copy);
+    if (chars) {
+      if (is_copy == JNI_FALSE) memset((void *)chars, 0, bytes);
+
+      (*env)->ReleaseStringCritical(env, arg, chars);
+    }
+  }
+
+  if (!chars) return;
+
+  if (is_copy == JNI_FALSE) {
+    zeroed_strings++;
+
+    if (!zero_logged_once) {
+      zero_logged_once = true;
+      LOGI("Zygote arg scrub: zeroed first argument in place (count=%d, bytes=%zu, pid=%d)",
+           original_count, bytes, (int)getpid());
+    }
+
+    return;
+  }
+
+  /* The runtime gave us a copy: the inline bytes were not touched and the string is intact
+     (the count is restored above).  Stop stashing for the rest of the process. */
+  scrub_ready = false;
+
+  if (!copy_logged_once) {
+    copy_logged_once = true;
+    LOGW("Zygote arg scrub: GetStringCritical returned a copy, scrub disabled");
   }
 }
 

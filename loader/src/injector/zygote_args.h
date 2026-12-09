@@ -29,9 +29,9 @@ extern "C" {
  */
 
 /*
- * Resolve the ART entry points and the String layout once per process.  Safe to call from
- * every zygote: a second call is a no-op.  The scrub stays disabled (and logs a warning)
- * when the layout or symbols cannot be resolved; it never guesses.
+ * Resolve the String layout once per process.  Safe to call from every zygote: a second call
+ * is a no-op.  The scrub stays disabled (and logs a warning) when the layout cannot be
+ * resolved; it never guesses.
  */
 void rz_zygote_args_init(JNIEnv *env);
 
@@ -73,13 +73,12 @@ void rz_zygote_args_finish_command(JNIEnv *env);
 /*
  * Zero the stashed argument values and drop the references.
  *
- * Only the parent zygote calls this.  It resolves each String object and blanks its inline
- * value bytes while leaving the object's count and size intact (see zygote_args.c for why
- * changing the count corrupts ART's HPROF heap walk).
- *
- * WARNING: the object pointer comes from Thread::DecodeGlobalJObject() and the write is not
- * protected by the ART mutator lock.  Treat this as a test feature until a safe runtime
- * entry point exists; see the review notes in the repository.
+ * Only the parent zygote calls this.  The write goes through GetStringCritical(), which
+ * enters the ART runtime, disables moving GC/thread flip and pins the inline value, so the
+ * bytes cannot move underneath the write and no ART object pointer is handled by hand.  A
+ * compressed String is briefly re-tagged as uncompressed with a length whose object size is
+ * identical, because GetStringCritical() only hands out the inline pointer for an
+ * uncompressed String; the original count is restored before the call returns.
  */
 void rz_zygote_args_scrub(JNIEnv *env);
 
@@ -89,8 +88,9 @@ void rz_zygote_args_clear(JNIEnv *env);
 /*
  * Blank one String's inline value bytes in place.
  *
- * This does not change String.count, so the object keeps its size and HPROF record shape.
- * It is a no-op when the String layout was not resolved or the argument is empty.
+ * The String's object size is never changed, so its HPROF record keeps its shape.  It is a
+ * no-op when the String layout was not resolved, the argument is empty, or the runtime
+ * refuses to hand out the inline value.
  */
 void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg);
 
