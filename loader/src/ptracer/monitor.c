@@ -45,11 +45,16 @@ enum ptracer_tracing_state {
 
 enum ptracer_tracing_state tracing_state = TRACING;
 
-/* INFO: Grace period after the last Zygote injection before we detach from
-           init. It gives the second Zygote (and Tango) time to be seen and
-           injected on devices that start both. */
+/*
+ * Grace period after the last Zygote injection before detaching from init.
+ *
+ * The first injection arms the timer; every later one re-arms it, so the countdown starts
+ * from the last Zygote seen.  It gives the second Zygote (and Tango) time to appear and be
+ * injected on devices that start both.
+ */
 #define AUTO_DETACH_DELAY_SEC 10
 
+/* True once the timer detached us; drives the 💤 status and the monitor shutdown. */
 static bool auto_detached = false;
 static int auto_detach_timer_fd = -1;
 
@@ -663,6 +668,7 @@ void sigchld_listener_callback() {
 
           LOGV("Forked %ld", child_pid);
         } else if (STOPPED_WITH(SIGTRAP, PTRACE_EVENT_STOP) && tracing_state == STOPPING) {
+          /* init stopped after PTRACE_INTERRUPT (auto-detach) or a user stop request. */
           if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) PLOGE("failed to detach init");
 
           tracing_state = STOPPED;
@@ -674,6 +680,7 @@ void sigchld_listener_callback() {
           update_status(NULL);
 
           if (auto_detached) {
+            /* Nothing is left to trace, so the monitor has no reason to stay alive. */
             LOGI("Auto-detach: stopping monitor (pid %d)", getpid());
 
             monitor_events_stop();
@@ -1001,6 +1008,7 @@ static bool update_status(const char *message) {
   return true;
 }
 
+/* Every Zygote this device has must have been injected; an unsupported ABI does not block. */
 static bool all_known_zygotes_injected() {
   if (!status64.supported && !status32.supported) return false;
   if (status64.supported && !status64.zygote_injected) return false;
@@ -1009,6 +1017,7 @@ static bool all_known_zygotes_injected() {
   return true;
 }
 
+/* Cancel a pending auto-detach, e.g. when the user explicitly resumes tracing. */
 static void disarm_auto_detach_timer() {
   if (auto_detach_timer_fd == -1) return;
 
@@ -1016,6 +1025,7 @@ static void disarm_auto_detach_timer() {
   timerfd_settime(auto_detach_timer_fd, 0, &its, NULL);
 }
 
+/* (Re)start the countdown from now.  Called on every Zygote injection while tracing. */
 static void arm_auto_detach_timer() {
   if (auto_detach_timer_fd == -1) return;
 
@@ -1031,6 +1041,13 @@ static void arm_auto_detach_timer() {
   LOGI("Auto-detach: timer armed for %d seconds", AUTO_DETACH_DELAY_SEC);
 }
 
+/*
+ * Timer expiry: the last injection is older than the grace period.
+ *
+ * If every known Zygote is injected, interrupt init so the tracer stops, and let the normal
+ * SIGCHLD stop path detach and shut the monitor down.  A late injection (or an explicit
+ * START) re-arms the timer, so this is safe to run more than once.
+ */
 static void auto_detach_timer_callback() {
   uint64_t expirations = 0;
   ssize_t ret = read(auto_detach_timer_fd, &expirations, sizeof(expirations));

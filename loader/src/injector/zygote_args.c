@@ -14,24 +14,31 @@
 #define ZYGOTE_ARGS_MAX 256
 
 /*
- * ART keeps a String's character data inline in the object (mirror::String::value_),
- * not in a Java array.  The dex class exposes only the packed "count" field:
- *   length = count >> 1, compressed = count & 1   (when COMPACT_STRINGS is enabled)
- * The runtime's HPROF writer emits the inline bytes as a synthetic primitive array.
+ * Why the inline value and not the count
  *
- * The count field must NOT be changed: the heap walker uses String::SizeOf(), which
- * derives the object size from the count.  Emptying the string makes the walker step
- * into the inline bytes and crash during a heap dump.
+ * ART stores a String's characters inline in the object (mirror::String::value_), not in a
+ * Java array.  The dex class only exposes the packed "count" field:
+ *   length     = count >> 1
+ *   compressed = count & 1        (when COMPACT_STRINGS is enabled)
+ * and ART's HPROF writer emits the inline bytes as a synthetic primitive array.
  *
- * Instead resolve the object pointer through ART and zero the inline value in place:
- *   offsets 0..7   Object header
- *   offset 8       count
- *   offset 12      hash
- *   offset 16      inline value
- * This keeps the object size and the HPROF record shape intact while replacing every
- * argument byte with NUL.
+ * The obvious cleanup, setting count to 0, is wrong: the heap walker computes
+ * String::SizeOf() from count, so a shorter count makes it advance only part of the
+ * object, land inside the inline value and treat arbitrary bytes as a class pointer.
+ * That crashes HPROF (and with it any heap dump, including an isolated service's).
  *
- * If the ART symbols are unavailable the scrub is disabled; it never falls back to
+ * So count stays untouched and only the value bytes are zeroed.  The object keeps its
+ * original size, the HPROF record keeps its original shape, and the scanner simply sees an
+ * all-NUL value array.
+ *
+ * Object layout on 64-bit (32-bit is the same minus the 4-byte gap):
+ *   offset 0    Object header (8)
+ *   offset 8    count (4)
+ *   offset 12   hash (4)
+ *   offset 16   inline value
+ * The offset is fixed by mirror::String's field order, which is audited for Android 12-17.
+ *
+ * If the ART symbols are unavailable the scrub stays disabled; it never falls back to
  * changing the count.
  */
 #define STRING_VALUE_OFFSET 16
@@ -46,6 +53,13 @@ static struct plti art_plti;
 static bool art_plti_attempted = false;
 static bool art_plti_ready = false;
 
+/*
+ * Resolve art::Thread::CurrentFromGdb() and art::Thread::DecodeGlobalJObject().
+ *
+ * dlsym(RTLD_DEFAULT) does not see libart.so from the injected loader's lookup scope, so the
+ * second attempt goes through PLTI: it parses the already-mapped libart.so from
+ * dl_iterate_phdr (no second copy is dlopen'ed) and reads the symbols from its .dynsym.
+ */
 static void resolve_art_symbols(void) {
   if (!art_thread_current) {
     art_thread_current = (thread_current_fn)dlsym(RTLD_DEFAULT, "_ZN3art6Thread14CurrentFromGdbEv");
@@ -96,9 +110,16 @@ static bool diag_logged = false;
 static unsigned scrub_events = 0;
 static unsigned zeroed_strings = 0;
 
+/*
+ * The stash is per thread because command parsing is, and because a zygote forks with
+ * whatever the parsing thread holds.  Each entry is a global reference so the String stays
+ * reachable (and cannot be collected) until the command is finished.
+ */
 static __thread jstring zygote_args[ZYGOTE_ARGS_MAX];
 static __thread int zygote_arg_count = 0;
+/* Set while we are inside a forked child; see rz_zygote_args_set_child(). */
 static __thread bool zygote_args_is_child = false;
+/* Set while the command being parsed is a fork command; only those are scrubbed. */
 static __thread bool zygote_args_fork_command = false;
 
 void rz_zygote_args_begin_fork(void) { zygote_args_fork_command = true; }
@@ -111,12 +132,17 @@ void rz_zygote_args_finish_command(JNIEnv *env) {
   if (!zygote_args_is_child && zygote_args_fork_command) {
     rz_zygote_args_scrub(env);
   } else {
+    /* Child, or a non-fork command whose values are still read after the buffer closes. */
     rz_zygote_args_clear(env);
   }
 
   zygote_args_fork_command = false;
 }
 
+/*
+ * Resolve what the scrub needs: the packed count field, whether strings are compressed, and
+ * the ART entry points.  Anything missing disables the scrub rather than risking a guess.
+ */
 void rz_zygote_args_init(JNIEnv *env) {
   if (init_attempted) return;
   init_attempted = true;
@@ -164,6 +190,13 @@ void rz_zygote_args_init(JNIEnv *env) {
   LOGI("Zygote arg scrub active (inline value, compact=%s)", compact_strings ? "on" : "off");
 }
 
+/*
+ * Blank one argument's inline value.
+ *
+ * The argument String must be reachable: callers pass the stashed global references, or
+ * elements of a Java array.  The object pointer is obtained through ART and the value bytes
+ * are overwritten with NUL; count, hash and object size are left exactly as ART wrote them.
+ */
 void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
   if (!env || !arg || !string_count_field || !art_thread_current || !art_decode_global) return;
 
@@ -175,8 +208,8 @@ void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
   }
 
   const bool compressed = compact_strings && (count & 1);
-  /* When compression is enabled the count is always packed: length << 1 | flag.
-     The flag can be 0 for an uncompressed string, so shift regardless. */
+  /* With COMPACT_STRINGS the count is always packed (length << 1 | flag); the flag is 0 for
+     an uncompressed string, so shift regardless.  Without compression it is the length. */
   const jint length = compact_strings ? (count >> 1) : count;
 
   if (!diag_logged) {
@@ -193,10 +226,12 @@ void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
   void *object = art_decode_global(thread, arg);
   if (!object) return;
 
+  /* The String data is compressed bytes or UTF-16 units depending on its coder.  The length
+     above is exact for this string, so the write stays inside the inline value. */
   const size_t bytes = compressed ? (size_t)length : (size_t)length * sizeof(jchar);
 
-  /* The count is intentionally left untouched.  HPROF keeps the original record shape
-     and the heap walker's object size stays valid; the value array is simply all NUL. */
+  /* count is intentionally untouched: HPROF's heap walker derives the object size from it,
+     and the value array is simply all NUL afterwards. */
   memset((uint8_t *)object + STRING_VALUE_OFFSET, 0, bytes);
   zeroed_strings++;
 
@@ -207,6 +242,7 @@ void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
   }
 }
 
+/* Same as above, for each String element of a Java array (pkg-data-info and similar lists). */
 void rz_zygote_args_scrub_string_array(JNIEnv *env, jobjectArray array) {
   if (!env || !array) return;
 
@@ -226,6 +262,13 @@ void rz_zygote_args_scrub_string_array(JNIEnv *env, jobjectArray array) {
   }
 }
 
+/*
+ * Keep an argument alive until its command is finished.
+ *
+ * Called from the nativeNextArg() hook, which runs during normal command parsing.  The global
+ * reference is what lets the scrub run later, from the parent only, without the String having
+ * been collected in between.
+ */
 void rz_zygote_args_stash(JNIEnv *env, jstring arg) {
   if (!env || !arg) return;
 
@@ -253,6 +296,12 @@ void rz_zygote_args_stash(JNIEnv *env, jstring arg) {
   zygote_args[zygote_arg_count++] = global;
 }
 
+/*
+ * Zero the stashed arguments and drop the references.
+ *
+ * Parent zygote only (see rz_zygote_args_finish_command()).  The summary line is written on
+ * the first scrub and then sparsely, so a normal boot does not produce one line per app.
+ */
 void rz_zygote_args_scrub(JNIEnv *env) {
   if (!env) return;
 
@@ -289,6 +338,7 @@ void rz_zygote_args_scrub(JNIEnv *env) {
   zygote_arg_count = 0;
 }
 
+/* Drop the stashed references without touching the strings; used in children and on close. */
 void rz_zygote_args_clear(JNIEnv *env) {
   if (!env) return;
 
