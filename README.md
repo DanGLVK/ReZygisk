@@ -23,6 +23,28 @@ The Zygisk Next developers are famous and trusted in the Android community, howe
 
 - FOSS (Forever)
 
+## Hardening in this fork
+
+### Ptrace monitor
+
+ReZygisk needs a ptracer attached to `init` during boot so it can inject the loader into the Zygotes. Upstream keeps that tracer (and its monitor) alive for the whole uptime, both to re-inject after a Zygote restart and to serve the WebUI Actions tab.
+
+This fork treats the tracer as a boot-time tool:
+
+- it detaches from `init` after every known Zygote has been injected;
+- the monitor waits briefly for the last injection, then exits;
+- the Actions tab is gone because there is no monitor left to control.
+
+What this fixes: the device no longer carries a permanent root tracer/monitor process and its control surface just to keep Zygisk alive. The trade-off is explicit: if a Zygote is restarted, Zygisk is not re-injected until the next reboot.
+
+### Zygote heap cleaner
+
+The platform zygote parses every app-start command in Java. Each argument becomes a `java.lang.String` in the zygote's heap (`--package-name=…`, `--nice-name=…`, `--app-data-dir=…`, `--seinfo=…`, `--invoke-with`, …). After the fork those strings are garbage, but the zygote rarely collects them, and every later child inherits the zygote's Java heap through copy-on-write. A freshly bound isolated process — or any app that can take a heap dump — can therefore read the launch arguments of processes it never launched.
+
+The cleaner captures the complete argument strings as they are parsed and, once the fork command has been fully handled, resolves the corresponding `String` objects through the loaded `libart.so` and zeroes their inline value bytes. It deliberately does **not** change `String.count`: ART's HPROF heap walker derives the object size from that field, so shortening it makes the walker step into the inline value and crash the dump. The value is blanked while the object shape, length and HPROF record stay valid.
+
+What this fixes: launch arguments are gone from the parent zygote's heap for every later child, not just hidden from a package-name filter. The launched process keeps its own copy (taken at `fork()`), so normal process startup is unchanged. If the ART layout or symbols are not available the cleaner disables itself instead of guessing; the fallback is the old, unscrubbed behaviour.
+
 ## Dependencies
 
 | Tool            | Description                            |
