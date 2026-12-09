@@ -19,37 +19,34 @@ The latest releases of Zygisk Next are not open-source, reserving entirely the c
 
 The Zygisk Next developers are famous and trusted in the Android community, however, this doesn't mean that the code is not malicious or vulnerable. We (PerformanC) understand they have their reasons to keep the code closed-source, but we believe the contrary.
 
+The same reasoning applies to what the platform itself leaks. Android's zygote keeps the complete launch arguments of every Java-parsed process start alive in its heap, and every later child inherits them through copy-on-write, so any app that can take a heap dump can read the package names, data directories and SELinux details of processes it never launched. That is an information disclosure bug in the platform, independent of any root framework, and this fork cleans it up in the zygote (see [Hardening in this fork](#hardening-in-this-fork)).
+
 ## Advantages
 
 - FOSS (Forever)
 
 ## Hardening in this fork
 
-### Ptrace monitor
+Two changes, both about what the device leaves behind. Neither is a Zygisk detection.
 
-ReZygisk needs a ptracer attached to `init` during boot so it can inject the loader into the Zygotes. Upstream keeps that tracer (and its monitor) alive for the whole uptime, both to re-inject after a Zygote restart and to serve the WebUI Actions tab.
+### Ptrace monitor: boot-time only
 
-This fork treats the tracer as a boot-time tool:
+ReZygisk needs a tracer on `init` to inject the loader into the Zygotes. Upstream keeps it (and the monitor) alive for the whole uptime to re-inject after a Zygote restart and to serve the WebUI Actions tab. This fork detaches after every known Zygote is injected, the monitor exits, and the Actions tab is removed because there is nothing left to control.
 
-- it detaches from `init` after every known Zygote has been injected;
-- the monitor waits briefly for the last injection, then exits;
-- the Actions tab is gone because there is no monitor left to control.
-
-What this fixes: the device no longer carries a permanent root tracer/monitor process and its control surface just to keep Zygisk alive. The trade-off is explicit: if a Zygote is restarted, Zygisk is not re-injected until the next reboot.
-
-In Duck Detector this is the **Zygisk** card's **init ptrace (I/O)** and **zygote ptrace (I/O)** checks — the “calibrated init or zygote ptrace I/O evidence” strong signal. While the monitor is attached, `init` and the app's parent Zygote are traced; after the detach there is no traced `init` or Zygote for those probes to calibrate against. The app's own `TracerPid` is unaffected either way, because the tracer targets `init` and the Zygotes, not the app process.
+Trade-off: a Zygote restart is not re-injected until the next reboot.
 
 ### Zygote heap cleaner
 
-The platform zygote parses every app-start command in Java. Each argument becomes a `java.lang.String` in the zygote's heap (`--package-name=…`, `--nice-name=…`, `--app-data-dir=…`, `--seinfo=…`, `--invoke-with`, …). After the fork those strings are garbage, but the zygote rarely collects them, and every later child inherits the zygote's Java heap through copy-on-write. A freshly bound isolated process — or any app that can take a heap dump — can therefore read the launch arguments of processes it never launched.
+The zygote parses each app-start command in Java, so every argument becomes a `java.lang.String` in its heap. Those strings are garbage after the fork, but the zygote rarely collects them, and later children inherit them through copy-on-write. Any app that can take a heap dump can read the launch arguments of processes it never launched: that is an information disclosure in the platform launch path, not a Zygisk artifact. It is cleaned here because the zygote is the one place where the fix covers every later child.
 
-This is **not a Zygisk detection**, and Zygisk does not create it. The residue is stock platform-zygote behaviour: the Java command parser leaves the argument strings alive for every later child whether or not any root framework is installed. It is an information-disclosure bug in the launch path, not an injection artifact. Zygisk is simply the right place to clean it: it already runs inside the zygote and owns the process-start hook, so the parent's heap can be fixed once for all children instead of adding a per-app or per-detector workaround.
+The cleaner stashes the full argument lines from `nativeNextArg()`, and once the command is handled it blanks the inline value of each `String` through the loaded `libart.so`. It deliberately leaves `String.count` alone: HPROF's heap walker derives the object size from it, and shrinking it makes the walker read past the object and crash the dump. If the ART layout cannot be resolved, it disables itself rather than guessing.
 
-The cleaner captures the complete argument strings as they are parsed and, once the fork command has been fully handled, resolves the corresponding `String` objects through the loaded `libart.so` and zeroes their inline value bytes. It deliberately does **not** change `String.count`: ART's HPROF heap walker derives the object size from that field, so shortening it makes the walker step into the inline value and crash the dump. The value is blanked while the object shape, length and HPROF record stay valid.
+The launched process keeps its own copy from `fork()`, so startup is unchanged.
 
-What this fixes: launch arguments are gone from the parent zygote's heap for every later child, not just hidden from a package-name filter. The launched process keeps its own copy (taken at `fork()`), so normal process startup is unchanged. If the ART layout or symbols are not available the cleaner disables itself instead of guessing; the fallback is the old, unscrubbed behaviour.
+### See also: Duck Detector
 
-Duck Detector's **Zygote heap residue** card surfaces this disclosure; it is a detector for the bug, not a Zygisk fingerprint. Its **Startup argument matching** method reads complete `--package-name=`, `--nice-name=` and `--app-data-dir=` strings from a fresh isolated process's HPROF and reports them as an `Argument trace`. Before the cleaner, the card listed the KernelSU manager package from the inherited zygote heap; after it, the same card reports `Startup argument strings: 0` and `Traces: Inconclusive`. The cleaner also defeats any other heap-dump based reading of those launch arguments, not only this card's catalog.
+- **Zygisk -> init/zygote ptrace (I/O)** observes the tracer on `init` and the parent Zygote; after auto-detach there is no traced target to calibrate against. The app's own `TracerPid` is unaffected.
+- **Zygote heap residue -> startup argument matching** reads the inherited argument strings; it now reports `Startup argument strings: 0` (Inconclusive) instead of naming the KernelSU manager package.
 
 ## Dependencies
 
