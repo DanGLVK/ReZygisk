@@ -13,7 +13,6 @@ const miniPageRegex = /mini_(.*)_(.*)/
 export const allMainPages = [
   'home',
   'modules',
-  'actions',
   'settings'
 ]
 

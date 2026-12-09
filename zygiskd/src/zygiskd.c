@@ -366,7 +366,6 @@ void zygiskd_start(char *restrict argv[]) {
   struct sigaction sa = { .sa_handler = SIG_IGN };
   sigaction(SIGPIPE, &sa, NULL);
 
-  bool first_process = true;
   while (1) {
     int client_fd = accept(socket_fd, NULL, NULL);
     if (client_fd == -1) {
@@ -418,31 +417,11 @@ void zygiskd_start(char *restrict argv[]) {
         ssize_t ret = read_uint32_t(client_fd, &uid);
         ASSURE_SIZE_READ("GetProcessFlags", "uid", ret, sizeof(uid), break);
 
-        /* INFO: Only used for Magisk, as it saves process names and not UIDs. */
-        char process[PROCESS_NAME_MAX_LEN];
-        ret = read_string(client_fd, process, sizeof(process));
-        if (ret == -1) {
-          LOGE("Failed reading process name.");
-
-          break;
-        }
-
         uint32_t flags = 0;
-        if (first_process) {
-          flags |= PROCESS_IS_FIRST_STARTED;
-
-          first_process = false;
-        }
-
         if (uid_is_manager(uid)) {
           flags |= PROCESS_IS_MANAGER;
-        } else {
-          if (uid_granted_root(uid)) {
-            flags |= PROCESS_GRANTED_ROOT;
-          }
-          if (uid_should_umount(uid, (const char *const)process)) {
-            flags |= PROCESS_ON_DENYLIST;
-          }
+        } else if (uid_granted_root(uid)) {
+          flags |= PROCESS_GRANTED_ROOT;
         }
 
         switch (impl.impl) {
@@ -630,37 +609,6 @@ void zygiskd_start(char *restrict argv[]) {
         }
 
         close(fd);
-
-        break;
-      }
-      case UpdateMountNamespace: {
-        pid_t pid = 0;
-        ssize_t ret = read_uint32_t(client_fd, (uint32_t *)&pid);
-        ASSURE_SIZE_READ("UpdateMountNamespace", "pid", ret, sizeof(pid), break);
-
-        uint8_t mns_state = 0;
-        ret = read_uint8_t(client_fd, &mns_state);
-        ASSURE_SIZE_READ("UpdateMountNamespace", "mns_state", ret, sizeof(mns_state), break);
-
-        uint32_t our_pid = (uint32_t)getpid();
-        ret = write_uint32_t(client_fd, our_pid);
-        ASSURE_SIZE_WRITE("UpdateMountNamespace", "our_pid", ret, sizeof(our_pid), break);
-
-        if ((enum MountNamespaceState)mns_state == Clean)
-          save_mns_fd(pid, Mounted, impl);
-
-        int ns_fd = save_mns_fd(pid, (enum MountNamespaceState)mns_state, impl);
-        if (ns_fd == -1) {
-          LOGE("Failed to save mount namespace fd for pid %d: %s", pid, strerror(errno));
-
-          ret = write_uint32_t(client_fd, (uint32_t)0);
-          ASSURE_SIZE_WRITE("UpdateMountNamespace", "ns_fd", ret, sizeof(ns_fd), break);
-
-          break;
-        }
-
-        ret = write_uint32_t(client_fd, (uint32_t)ns_fd);
-        ASSURE_SIZE_WRITE("UpdateMountNamespace", "ns_fd", ret, sizeof(ns_fd), break);
 
         break;
       }

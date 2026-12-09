@@ -27,18 +27,12 @@ const char *ksu_manager_pkgs[] = {
 
 #define CMD_GET_VERSION 2
 #define CMD_UID_GRANTED_ROOT 12
-#define CMD_UID_SHOULD_UMOUNT 13
 #define CMD_GET_MANAGER_UID 16
 #define CMD_HOOK_MODE 0xC0DEAD1A
 
 struct ksu_uid_granted_root_cmd {
   uint32_t uid;
   uint8_t granted;
-};
-
-struct ksu_uid_should_umount_cmd {
-  uint32_t uid;
-  uint8_t should_umount;
 };
 
 struct ksu_get_manager_uid_cmd {
@@ -55,7 +49,6 @@ struct ksu_get_hook_mode_cmd {
 };
 
 #define KSU_IOCTL_UID_GRANTED_ROOT _IOC(_IOC_READ|_IOC_WRITE, 'K', 8, 0)
-#define KSU_IOCTL_UID_SHOULD_UMOUNT _IOC(_IOC_READ|_IOC_WRITE, 'K', 9, 0)
 #define KSU_IOCTL_GET_MANAGER_UID _IOC(_IOC_READ, 'K', 10, 0)
 #define KSU_IOCTL_SET_FEATURE _IOC(_IOC_WRITE, 'K', 14, 0)
 
@@ -146,11 +139,14 @@ void ksu_get_existence(struct root_impl_state *state) {
     .value = 0
   };
 
-  /* INFO: Tell KernelSU to not umount, and let us handle it */
+  /* INFO: KernelSU's kernel_umount unmounts modules in every app mount
+             namespace. That leaves mount ID holes (e.g. NativeTest's
+             data_mirror predecessor check), which are picked up by integrity
+             scanners. NoMount hides files without mounts, so keep KernelSU's
+             mount-based unmount disabled and let NoMount handle it.
+  */
   if (ioctl(ksu_fd, KSU_IOCTL_SET_FEATURE, &cmd) == -1) {
     LOGW("Failed to ioctl KSU_IOCTL_SET_FEATURE: %s\n", strerror(errno));
-
-    /* INFO: Not a fatal error, just log and continue */
   }
 
   struct ksu_get_hook_mode_cmd hook_mode_cmd = { 0 };
@@ -185,31 +181,6 @@ bool ksu_uid_granted_root(uid_t uid) {
   }
 
   return cmd.granted;
-}
-
-bool ksu_uid_should_umount(uid_t uid) {
-  if (!ksu_uses_new_ksuctl) {
-    bool should_umount = false;
-    uint32_t result = 0;
-    prctl(KSU_INSTALL_MAGIC1, CMD_UID_SHOULD_UMOUNT, uid, &should_umount, &result);
-
-    if ((int)result != KSU_INSTALL_MAGIC1) return false;
-
-    return should_umount;
-  }
-
-  struct ksu_uid_should_umount_cmd cmd = {
-    .uid = uid,
-    .should_umount = 0
-  };
-
-  if (ioctl(ksu_fd, KSU_IOCTL_UID_SHOULD_UMOUNT, &cmd) == -1) {
-    LOGE("Failed to ioctl KSU_IOCTL_UID_SHOULD_UMOUNT: %s\n", strerror(errno));
-
-    return false;
-  }
-
-  return cmd.should_umount;
 }
 
 bool ksu_uid_is_manager(uid_t uid) {

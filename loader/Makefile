@@ -18,8 +18,9 @@ else
 	TYPE_LDFLAGS =
 endif
 
+# INFO: -fstack-protector-strong comes from NDK_CFLAGS, do not override it here.
 LOADER_CFLAGS = -std=c18 -D_GNU_SOURCE -Wall -Wextra -fno-rtti -fno-exceptions         \
-				-fno-stack-protector -fomit-frame-pointer -Wno-builtin-macro-redefined \
+				-fomit-frame-pointer -Wno-builtin-macro-redefined \
 				'-D__FILE__=__FILE_NAME__' -DZKSU_VERSION=\"$(ZKSU_VERSION)\"
 
 COMMON_LDFLAGS = -static-libstdc++ -Wl,--build-id=sha1 -Wl,--no-rosegment           \
@@ -29,7 +30,7 @@ COMMON_LDFLAGS = -static-libstdc++ -Wl,--build-id=sha1 -Wl,--no-rosegment       
 COMMON_SRCS = src/common/daemon.c src/common/elf_util.c   \
 			  src/common/misc.c src/common/socket_utils.c
 INJECTOR_SRCS = src/injector/alloc.c src/injector/cpp_strings.c src/injector/entry.c \
-				src/injector/hook.c src/injector/ptrace_clear.c
+				src/injector/hook.c src/injector/ptrace_clear.c src/injector/zygote_args.c
 PTRACER_SRCS = src/ptracer/main.c src/ptracer/monitor.c src/ptracer/ptracer.c \
 			   src/ptracer/remote_csoloader.c src/ptracer/utils.c
 

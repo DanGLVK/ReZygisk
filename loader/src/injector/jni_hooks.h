@@ -579,4 +579,137 @@ static void do_hook_zygote(JNIEnv *env) {
   jni_hook_list_add(clz, hooks, hooks_count);
 }
 
+/*
+ * ZygoteCommandBuffer argument scrub.
+ *
+ * nativeNextArg() is the only point that sees the complete wire-format argument lines
+ * ("--package-name=...", "--nice-name=...", "--app-data-dir=...", ...).  Stash them and
+ * zero the parent zygote's copies after the fork command has been handled.  Children keep
+ * their own COW copy, which they still use for handleChildProc/zygoteInit.
+ */
+static jstring (*zygote_args_next_arg_orig)(JNIEnv *, jclass, jlong) = NULL;
+static jboolean (*zygote_args_fork_repeatedly_orig)(JNIEnv *, jclass, jlong, jint, jint, jint, jstring) = NULL;
+static jint (*zygote_args_get_count_orig)(JNIEnv *, jclass, jlong) = NULL;
+static void (*zygote_args_free_buffer_orig)(JNIEnv *, jclass, jlong) = NULL;
+
+static jstring zygote_args_next_arg(JNIEnv *env, jclass clazz, jlong buffer) {
+  jstring arg = zygote_args_next_arg_orig(env, clazz, buffer);
+
+  rz_zygote_args_stash(env, arg);
+
+  return arg;
+}
+
+static jboolean zygote_args_fork_repeatedly(JNIEnv *env, jclass clazz, jlong buffer,
+                                            jint zygote_socket_fd, jint expected_uid,
+                                            jint min_uid, jstring first_nice_name) {
+  rz_zygote_args_begin_fork();
+
+  jboolean in_child = zygote_args_fork_repeatedly_orig(
+    env, clazz, buffer, zygote_socket_fd, expected_uid, min_uid, first_nice_name
+  );
+
+  if (in_child) {
+    rz_zygote_args_set_child(true);
+    rz_zygote_args_clear(env);
+  } else {
+    rz_zygote_args_set_child(false);
+    /* Keep the stash until the next getCount()/freeNativeBuffer(), which run outside
+       the pre-fork/post-fork critical region. */
+  }
+
+  return in_child;
+}
+
+static jint zygote_args_get_count(JNIEnv *env, jclass clazz, jlong buffer) {
+  /* A new command is about to be parsed.  The previous command has been fully handled;
+     scrub it here rather than inside the zygote's fork critical region. */
+  rz_zygote_args_finish_command(env);
+
+  return zygote_args_get_count_orig(env, clazz, buffer);
+}
+
+static void zygote_args_free_buffer(JNIEnv *env, jclass clazz, jlong buffer) {
+  zygote_args_free_buffer_orig(env, clazz, buffer);
+
+  /* --set-api-denylist-exemptions is handled after the buffer is closed.  finish_command()
+     only scrubs commands marked as fork commands, so those values stay intact. */
+  rz_zygote_args_finish_command(env);
+}
+
+static void do_hook_command_buffer(JNIEnv *env) {
+  static bool hooks_done = false;
+
+  if (!can_hook_jni || hooks_done) return;
+
+  hooks_done = true;
+
+  const char *clz = "com/android/internal/os/ZygoteCommandBuffer";
+
+  JNINativeMethod candidates[] = {
+    {
+      "nativeNextArg",
+      "(J)Ljava/lang/String;",
+      (void *) &zygote_args_next_arg
+    },
+    {
+      "nativeForkRepeatedly",
+      "(JIIILjava/lang/String;)Z",
+      (void *) &zygote_args_fork_repeatedly
+    },
+    {
+      "nativeGetCount",
+      "(J)I",
+      (void *) &zygote_args_get_count
+    },
+    {
+      "freeNativeBuffer",
+      "(J)V",
+      (void *) &zygote_args_free_buffer
+    },
+  };
+
+  hook_jni_methods(env, clz, candidates, 4);
+
+  JNINativeMethod hooked[4];
+  int hooked_count = 0;
+
+  if (candidates[0].fnPtr) {
+    zygote_args_next_arg_orig = (jstring (*)(JNIEnv *, jclass, jlong)) candidates[0].fnPtr;
+    hooked[hooked_count++] = candidates[0];
+  } else {
+    LOGW("Zygote arg scrub: nativeNextArg is unavailable");
+  }
+
+  if (candidates[1].fnPtr) {
+    zygote_args_fork_repeatedly_orig =
+      (jboolean (*)(JNIEnv *, jclass, jlong, jint, jint, jint, jstring)) candidates[1].fnPtr;
+    hooked[hooked_count++] = candidates[1];
+  } else {
+    LOGW("Zygote arg scrub: nativeForkRepeatedly is unavailable");
+  }
+
+  if (candidates[2].fnPtr) {
+    zygote_args_get_count_orig = (jint (*)(JNIEnv *, jclass, jlong)) candidates[2].fnPtr;
+    hooked[hooked_count++] = candidates[2];
+  } else {
+    LOGW("Zygote arg scrub: nativeGetCount is unavailable");
+  }
+
+  if (candidates[3].fnPtr) {
+    zygote_args_free_buffer_orig = (void (*)(JNIEnv *, jclass, jlong)) candidates[3].fnPtr;
+    hooked[hooked_count++] = candidates[3];
+  }
+
+  LOGI("Zygote arg scrub: hooks nextArg=%s forkRepeatedly=%s getCount=%s freeBuffer=%s",
+       candidates[0].fnPtr ? "on" : "off",
+       candidates[1].fnPtr ? "on" : "off",
+       candidates[2].fnPtr ? "on" : "off",
+       candidates[3].fnPtr ? "on" : "off");
+
+  if (hooked_count == 0) return;
+
+  jni_hook_list_add(clz, hooked, hooked_count);
+}
+
 #endif /* JNI_HOOKS_H */

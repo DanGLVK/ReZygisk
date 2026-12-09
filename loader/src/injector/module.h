@@ -15,15 +15,11 @@
 
 enum rezygiskd_flags : uint32_t {
   PROCESS_GRANTED_ROOT = (1u << 0),
-  PROCESS_ON_DENYLIST = (1u << 1),
 
   PROCESS_IS_MANAGER = (1u << 27),
   PROCESS_ROOT_IS_APATCH = (1u << 28),
   PROCESS_ROOT_IS_KSU = (1u << 29),
-  PROCESS_ROOT_IS_MAGISK = (1u << 30),
-  PROCESS_IS_FIRST_STARTED = (1u << 31),
-
-  PRIVATE_MASK = PROCESS_IS_FIRST_STARTED
+  PROCESS_ROOT_IS_MAGISK = (1u << 30)
 };
 
 struct app_specialize_args_v1 {
@@ -99,13 +95,10 @@ struct server_specialize_args_v1 {
 };
 
 enum rezygisk_options {
-  /* INFO: Force ReZygisk to umount the root related mounts on this process. This option
-             will only take effect if set in pre...Specialize, as ReZygisk umounts at
-             that point.
-
-           ReZygisk Umount System will not umount all root related mounts, read ReZygiskd
-             umount_root function in utils.c file to understand how it selects the ones
-             to umount.
+  /* INFO: Kept for Zygisk API compatibility. ReZygisk no longer performs any
+             mount or unmount operation, so this option is accepted but has
+             no effect. Root related mounts are left for the root implementation
+             to handle.
   */
   FORCE_DENYLIST_UNMOUNT = 0,
 

@@ -1,0 +1,301 @@
+#include <dlfcn.h>
+#include <jni.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "logging.h"
+#include "plti.h"
+
+#include "zygote_args.h"
+
+/* A fork command carries a few dozen arguments; 256 is comfortably above any of them. */
+#define ZYGOTE_ARGS_MAX 256
+
+/*
+ * ART keeps a String's character data inline in the object (mirror::String::value_),
+ * not in a Java array.  The dex class exposes only the packed "count" field:
+ *   length = count >> 1, compressed = count & 1   (when COMPACT_STRINGS is enabled)
+ * The runtime's HPROF writer emits the inline bytes as a synthetic primitive array.
+ *
+ * The count field must NOT be changed: the heap walker uses String::SizeOf(), which
+ * derives the object size from the count.  Emptying the string makes the walker step
+ * into the inline bytes and crash during a heap dump.
+ *
+ * Instead resolve the object pointer through ART and zero the inline value in place:
+ *   offsets 0..7   Object header
+ *   offset 8       count
+ *   offset 12      hash
+ *   offset 16      inline value
+ * This keeps the object size and the HPROF record shape intact while replacing every
+ * argument byte with NUL.
+ *
+ * If the ART symbols are unavailable the scrub is disabled; it never falls back to
+ * changing the count.
+ */
+#define STRING_VALUE_OFFSET 16
+
+typedef void *(*thread_current_fn)(void);
+typedef void *(*thread_decode_global_fn)(const void *, jobject);
+
+static thread_current_fn art_thread_current = NULL;
+static thread_decode_global_fn art_decode_global = NULL;
+
+static struct plti art_plti;
+static bool art_plti_attempted = false;
+static bool art_plti_ready = false;
+
+static void resolve_art_symbols(void) {
+  if (!art_thread_current) {
+    art_thread_current = (thread_current_fn)dlsym(RTLD_DEFAULT, "_ZN3art6Thread14CurrentFromGdbEv");
+  }
+  if (!art_decode_global) {
+    art_decode_global = (thread_decode_global_fn)dlsym(
+      RTLD_DEFAULT, "_ZNK3art6Thread19DecodeGlobalJObjectEP8_jobject");
+  }
+
+  if (art_thread_current && art_decode_global) return;
+
+  if (!art_plti_attempted) {
+    art_plti_attempted = true;
+
+    plti_init(&art_plti);
+    art_plti_ready = plti_add_lib(&art_plti, "libart.so");
+    if (!art_plti_ready) {
+      LOGW("Zygote arg scrub: plti_add_lib(libart.so) failed");
+
+      return;
+    }
+  }
+
+  if (!art_plti_ready) return;
+
+  if (!art_thread_current) {
+    art_thread_current = (thread_current_fn)plti_find_symbol(
+      &art_plti, "libart.so", "_ZN3art6Thread14CurrentFromGdbEv");
+  }
+  if (!art_decode_global) {
+    art_decode_global = (thread_decode_global_fn)plti_find_symbol(
+      &art_plti, "libart.so", "_ZNK3art6Thread19DecodeGlobalJObjectEP8_jobject");
+  }
+
+  if (art_thread_current && art_decode_global) {
+    LOGI("Zygote arg scrub: ART object decode symbols resolved from libart.so");
+  }
+}
+
+static jfieldID string_count_field = NULL;
+static bool compact_strings = false;
+static bool init_attempted = false;
+static bool stash_overflow_logged = false;
+static bool stash_logged_once = false;
+static bool zero_logged_once = false;
+static bool summary_logged_once = false;
+static bool diag_logged = false;
+static unsigned scrub_events = 0;
+static unsigned zeroed_strings = 0;
+
+static __thread jstring zygote_args[ZYGOTE_ARGS_MAX];
+static __thread int zygote_arg_count = 0;
+static __thread bool zygote_args_is_child = false;
+static __thread bool zygote_args_fork_command = false;
+
+void rz_zygote_args_begin_fork(void) { zygote_args_fork_command = true; }
+
+void rz_zygote_args_set_child(bool child) { zygote_args_is_child = child; }
+
+void rz_zygote_args_finish_command(JNIEnv *env) {
+  if (!env) return;
+
+  if (!zygote_args_is_child && zygote_args_fork_command) {
+    rz_zygote_args_scrub(env);
+  } else {
+    rz_zygote_args_clear(env);
+  }
+
+  zygote_args_fork_command = false;
+}
+
+void rz_zygote_args_init(JNIEnv *env) {
+  if (init_attempted) return;
+  init_attempted = true;
+
+  if (!env) return;
+
+  jclass string_class = (*env)->FindClass(env, "java/lang/String");
+  if (!string_class) {
+    (*env)->ExceptionClear(env);
+    LOGW("Zygote arg scrub: java.lang.String not found");
+
+    return;
+  }
+
+  jfieldID count_field = (*env)->GetFieldID(env, string_class, "count", "I");
+  if (!count_field) {
+    (*env)->ExceptionClear(env);
+    LOGW("Zygote arg scrub: java.lang.String.count is unavailable");
+
+    (*env)->DeleteLocalRef(env, string_class);
+
+    return;
+  }
+
+  string_count_field = count_field;
+
+  jfieldID compact_field = (*env)->GetStaticFieldID(env, string_class, "COMPACT_STRINGS", "Z");
+  if (compact_field) {
+    compact_strings = (*env)->GetStaticBooleanField(env, string_class, compact_field) == JNI_TRUE;
+  } else {
+    (*env)->ExceptionClear(env);
+    compact_strings = false;
+  }
+
+  (*env)->DeleteLocalRef(env, string_class);
+
+  resolve_art_symbols();
+
+  if (!art_thread_current || !art_decode_global) {
+    LOGW("Zygote arg scrub: ART object decode symbols are unavailable, scrub disabled");
+
+    return;
+  }
+
+  LOGI("Zygote arg scrub active (inline value, compact=%s)", compact_strings ? "on" : "off");
+}
+
+void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
+  if (!env || !arg || !string_count_field || !art_thread_current || !art_decode_global) return;
+
+  jint count = (*env)->GetIntField(env, arg, string_count_field);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+
+    return;
+  }
+
+  const bool compressed = compact_strings && (count & 1);
+  /* When compression is enabled the count is always packed: length << 1 | flag.
+     The flag can be 0 for an uncompressed string, so shift regardless. */
+  const jint length = compact_strings ? (count >> 1) : count;
+
+  if (!diag_logged) {
+    diag_logged = true;
+    LOGI("Zygote arg scrub diag: count=%d compact=%d compressed=%d length=%d",
+         count, compact_strings, compressed, length);
+  }
+
+  if (length <= 0) return;
+
+  void *thread = art_thread_current();
+  if (!thread) return;
+
+  void *object = art_decode_global(thread, arg);
+  if (!object) return;
+
+  const size_t bytes = compressed ? (size_t)length : (size_t)length * sizeof(jchar);
+
+  /* The count is intentionally left untouched.  HPROF keeps the original record shape
+     and the heap walker's object size stays valid; the value array is simply all NUL. */
+  memset((uint8_t *)object + STRING_VALUE_OFFSET, 0, bytes);
+  zeroed_strings++;
+
+  if (!zero_logged_once) {
+    zero_logged_once = true;
+    LOGI("Zygote arg scrub: zeroed first argument in place (count=%d, bytes=%zu, pid=%d)",
+         count, bytes, (int)getpid());
+  }
+}
+
+void rz_zygote_args_scrub_string_array(JNIEnv *env, jobjectArray array) {
+  if (!env || !array) return;
+
+  jsize length = (*env)->GetArrayLength(env, array);
+  for (jsize i = 0; i < length; i++) {
+    jstring value = (jstring)(*env)->GetObjectArrayElement(env, array, i);
+    if (value) {
+      rz_zygote_args_scrub_string(env, value);
+      (*env)->DeleteLocalRef(env, value);
+    }
+
+    if ((*env)->ExceptionCheck(env)) {
+      (*env)->ExceptionClear(env);
+
+      return;
+    }
+  }
+}
+
+void rz_zygote_args_stash(JNIEnv *env, jstring arg) {
+  if (!env || !arg) return;
+
+  if (zygote_arg_count >= ZYGOTE_ARGS_MAX) {
+    if (!stash_overflow_logged) {
+      stash_overflow_logged = true;
+      LOGW("Zygote arg scrub: argument stash is full, skipping the rest");
+    }
+
+    return;
+  }
+
+  jstring global = (jstring)(*env)->NewGlobalRef(env, arg);
+  if (!global) {
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+
+    return;
+  }
+
+  if (!stash_logged_once) {
+    stash_logged_once = true;
+    LOGI("Zygote arg scrub: nativeNextArg captured its first argument (pid=%d)", (int)getpid());
+  }
+
+  zygote_args[zygote_arg_count++] = global;
+}
+
+void rz_zygote_args_scrub(JNIEnv *env) {
+  if (!env) return;
+
+  const int count = zygote_arg_count;
+
+  if (count > 0 && string_count_field) {
+    for (int i = 0; i < count; i++) {
+      rz_zygote_args_scrub_string(env, zygote_args[i]);
+      (*env)->DeleteGlobalRef(env, zygote_args[i]);
+      zygote_args[i] = NULL;
+    }
+
+    scrub_events++;
+
+    /* First scrub proves the hook chain runs; a sparse periodic line keeps it verifiable
+       without writing one line per app start. */
+    if (!summary_logged_once || (scrub_events % 64) == 0) {
+      summary_logged_once = true;
+      LOGI("Zygote arg scrub: processed %d argument string(s) (scrubs=%u, zeroed=%u, pid=%d)",
+           count, scrub_events, zeroed_strings, (int)getpid());
+    }
+  } else if (count > 0) {
+    if (!summary_logged_once) {
+      summary_logged_once = true;
+      LOGW("Zygote arg scrub: %d argument string(s) left intact (scrub unavailable)", count);
+    }
+
+    for (int i = 0; i < count; i++) {
+      (*env)->DeleteGlobalRef(env, zygote_args[i]);
+      zygote_args[i] = NULL;
+    }
+  }
+
+  zygote_arg_count = 0;
+}
+
+void rz_zygote_args_clear(JNIEnv *env) {
+  if (!env) return;
+
+  for (int i = 0; i < zygote_arg_count; i++) {
+    (*env)->DeleteGlobalRef(env, zygote_args[i]);
+    zygote_args[i] = NULL;
+  }
+
+  zygote_arg_count = 0;
+}

@@ -90,23 +90,6 @@ bool uid_granted_root(uid_t uid) {
   }
 }
 
-bool uid_should_umount(uid_t uid, const char *const process) {
-  switch (impl.impl) {
-    case KernelSU: {
-      return ksu_uid_should_umount(uid);
-    }
-    case APatch: {
-      return apatch_uid_should_umount(uid, process);
-    }
-    case Magisk: {
-      return magisk_uid_should_umount(process);
-    }
-    default: {
-      return false;
-    }
-  }
-}
-
 uid_t uid_from_pkg(const char *restrict pkg) {
   DIR *dir = opendir("/data/user");
   if (!dir) {

@@ -27,6 +27,7 @@
 #include "art_method.h"
 #include "cpp_strings.h"
 #include "registers.h"
+#include "zygote_args.h"
 
 void *start_addr = NULL;
 size_t block_size = 0;
@@ -40,7 +41,6 @@ enum {
   APP_FORK_AND_SPECIALIZE,
   APP_SPECIALIZE,
   SERVER_FORK_AND_SPECIALIZE,
-  DO_REVERT_UNMOUNT,
   SKIP_FD_SANITIZATION,
 
   FLAG_MAX
@@ -191,42 +191,6 @@ static void jni_hook_list_add(const char *class_name, JNINativeMethod *methods, 
 
   jni_hook_list[jni_hook_list_count].methods_count = count;
   jni_hook_list_count++;
-}
-
-static bool update_mnt_ns(enum mount_namespace_state mns_state, bool dry_run) {
-  char ns_path[PATH_MAX];
-  if (!rezygiskd_update_mns(mns_state, ns_path, sizeof(ns_path))) {
-    PLOGE("Failed to update mount namespace");
-
-    return false;
-  }
-
-  if (dry_run) return true;
-
-  int updated_ns = open(ns_path, O_RDONLY);
-  if (updated_ns == -1) {
-    PLOGE("Failed to open mount namespace [%s]", ns_path);
-
-    return false;
-  }
-
-  char *mns_state_str = "unknown";
-  if (mns_state == Clean) mns_state_str = "clean";
-  if (mns_state == Mounted) mns_state_str = "mounted";
-
-  LOGD("set mount namespace to [%s] fd=[%d]: %s", ns_path, updated_ns, mns_state_str);
-
-  if (setns(updated_ns, CLONE_NEWNS) == -1) {
-    PLOGE("Failed to set mount namespace [%s]", ns_path);
-
-    close(updated_ns);
-
-    return false;
-  }
-
-  close(updated_ns);
-
-  return true;
 }
 
 /* INFO: Hook function declarations */
@@ -681,7 +645,9 @@ static void initialize_jni_hook(void) {
   }
 
   can_hook_jni = true;
+  rz_zygote_args_init(env);
   do_hook_zygote(env);
+  do_hook_command_buffer(env);
 
   /* INFO: ART leaks through libc strings from ReZygisk. We immediately
              clear them here. */
@@ -919,8 +885,10 @@ static void api_set_option(void *id, enum rezygisk_options opt) {
 
   switch (opt) {
     case FORCE_DENYLIST_UNMOUNT: {
-      FLAG_SET(g_ctx, DO_REVERT_UNMOUNT);
-
+      /* INFO: Accepted for Zygisk API compatibility. ReZygisk does not perform
+                 any mount or unmount operation anymore, so there is nothing to
+                 schedule here. Root mounts are handled by the root implementation.
+      */
       break;
     }
     case DLCLOSE_MODULE_LIBRARY: {
@@ -947,7 +915,7 @@ static int api_get_module_dir(void *id) {
 static uint32_t api_get_flags(void) {
   if (!g_ctx) return 0;
 
-  return (g_ctx->info_flags & ~PRIVATE_MASK);
+  return g_ctx->info_flags;
 }
 
 bool rezygisk_module_register(struct rezygisk_api *api, struct rezygisk_abi const *target_module) {
@@ -1258,22 +1226,7 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
     (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, data_dir);
   }
 
-  ctx->info_flags = rezygiskd_get_process_flags(uid, ctx->process);
-  /* INFO: To ensure we are really using a clean mount namespace, we use
-              the first process it as reference for clean mount namespace,
-              before it even does something, so that it will be clean yet
-              with expected mounts.
-
-           To avoid duplication, we will bypass this update_mnt_ns if we
-             are going to execute it later, as the app will be in the
-             denylist.
-  */
-  if ((ctx->info_flags & PROCESS_IS_FIRST_STARTED) == PROCESS_IS_FIRST_STARTED &&
-      (ctx->info_flags & PROCESS_ON_DENYLIST) == 0 &&
-      (ctx->info_flags & PROCESS_IS_MANAGER) == 0
-  ) {
-    update_mnt_ns(Clean, true);
-  }
+  ctx->info_flags = rezygiskd_get_process_flags(uid);
 
   if ((ctx->info_flags & PROCESS_IS_MANAGER) == PROCESS_IS_MANAGER) {
     LOGD("Manager process detected. Notifying that Zygisk has been enabled.");
@@ -1291,40 +1244,7 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
     setenv("ZYGISK_ENABLED", "1", 1);
   }
 
-  /* INFO: Modules only have two "start off" points from Zygisk, preSpecialize and
-             postSpecialize. In preSpecialize, the process still has privileged
-             permissions, and therefore can execute mount/umount/setns functions.
-             If we update the mount namespace AFTER executing them, any mounts made
-             will be lost, and the process will not have access to them anymore.
-
-           In postSpecialize, while still could have its mounts modified with the
-             assistance of a Zygisk companion, it will already have the mount
-             namespace switched by then, so there won't be issues.
-
-           Knowing this, we update the mns before execution, so that they can still
-             make changes to mounts in DenyListed processes without being reverted.
-  */
-  bool in_denylist = (ctx->info_flags & PROCESS_ON_DENYLIST) == PROCESS_ON_DENYLIST;
-  if (in_denylist) {
-    FLAG_SET(ctx, DO_REVERT_UNMOUNT);
-    update_mnt_ns(Clean, false);
-  }
-
-  /* INFO: Executed after setns to ensure a module can update the mounts of an
-              application without worrying about it being overwritten by setns.
-  */
   rz_run_modules_pre(ctx);
-
-  /* INFO: The modules may request that although the process is NOT in
-              the DenyList, it has its mount namespace switched to the clean
-              one.
-
-              So to ensure this behavior happens, we must also check after the
-              modules are loaded and executed, so that the modules can have
-              the chance to request it.
-  */
-  if (!in_denylist && FLAG_GET(ctx, DO_REVERT_UNMOUNT))
-    update_mnt_ns(Clean, false);
 }
 
 static void rz_app_specialize_post(struct zygisk_context *ctx) {
@@ -1346,6 +1266,10 @@ static void rz_nativeSpecializeAppProcess_pre(struct zygisk_context *ctx) {
 static void rz_nativeSpecializeAppProcess_post(struct zygisk_context *ctx) {
   LOGV("post specialize [%s]", ctx->process);
   rz_app_specialize_post(ctx);
+
+  /* This is the USAP/childMain path.  It is a forked child process, not a zygote server. */
+  rz_zygote_args_set_child(true);
+  rz_zygote_args_clear(ctx->env);
 }
 
 static void rz_nativeForkSystemServer_pre(struct zygisk_context *ctx) {
@@ -1363,10 +1287,11 @@ static void rz_nativeForkSystemServer_pre(struct zygisk_context *ctx) {
 static void rz_nativeForkSystemServer_post(struct zygisk_context *ctx) {
   if (ctx->pid == 0) {
     LOGV("post forkSystemServer");
-
+    rz_zygote_args_set_child(true);
     rz_run_modules_post(ctx);
   }
 
+  rz_zygote_args_clear(ctx->env);
   rz_fork_post(ctx);
 }
 
@@ -1374,6 +1299,10 @@ static void rz_nativeForkAndSpecialize_pre(struct zygisk_context *ctx) {
   ctx->process = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->nice_name, NULL);
   LOGV("pre forkAndSpecialize [%s]", ctx->process);
   FLAG_SET(ctx, APP_FORK_AND_SPECIALIZE);
+
+  /* Do not touch the argument strings here: the runtime is about to enter its pre-fork
+     critical region.  Only mark the command; the scrub runs from getCount/freeNativeBuffer. */
+  rz_zygote_args_begin_fork();
 
   rz_fork_pre(ctx);
   if (!is_zygote_child(ctx)) return;
@@ -1386,6 +1315,20 @@ static void rz_nativeForkAndSpecialize_post(struct zygisk_context *ctx) {
   if (ctx->pid == 0) {
     LOGV("post forkAndSpecialize [%s]", ctx->process);
     rz_app_specialize_post(ctx);
+
+    /* An AppZygote child becomes another zygote server and must scrub its own children.
+       A normal application/USAP child only drops the inherited references. */
+    const bool child_zygote =
+      ctx->args.app->is_child_zygote && *ctx->args.app->is_child_zygote;
+    rz_zygote_args_set_child(!child_zygote);
+    rz_zygote_args_clear(ctx->env);
+  } else if (ctx->pid > 0) {
+    rz_zygote_args_set_child(false);
+    /* The scrub happens later in getCount()/freeNativeBuffer(), outside the zygote's
+       pre-fork/post-fork critical region.  Never run JNI string writes here. */
+  } else {
+    rz_zygote_args_set_child(false);
+    rz_zygote_args_clear(ctx->env);
   }
 
   rz_fork_post(ctx);
@@ -1404,6 +1347,10 @@ static void rz_init(struct zygisk_context *ctx, JNIEnv *env, void *args) {
 
 static void rz_cleanup(struct zygisk_context *ctx) {
   g_ctx = NULL;
+
+  /* Do not drop the argument stash here: in the parent it is needed until the next
+     getCount()/freeNativeBuffer(), which run outside the fork critical region.  Children
+     clear their copy in the post hooks. */
 
   if (!is_zygote_child(ctx)) return;
 

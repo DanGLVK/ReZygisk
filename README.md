@@ -2,6 +2,13 @@
 
 [Español(Argentina)](/READMEs/README_es-AR.md)|[Bahasa Indonesia](/READMEs/README_id-ID.md)|[Português Brasileiro](/READMEs/README_pt-BR.md)|[Українська](/READMEs/README_uk-UA.md)|[Tiếng Việt](/READMEs/README_vi-VN.md)|[فارسی](/READMEs/README_fa-IR.md)|[简体中文](/READMEs/README_zh-CN.md)
 
+> [!IMPORTANT]
+> **This is a NoMount-oriented fork.** It is intended for users of [NoMount](https://github.com/maxsteeel/nomount), which injects files without creating mounts. This fork performs no per-process mount or unmount handling and **never creates mount points**: the per-process mount namespace switching and DenyList unmount logic were removed. Mount hiding and redirection are left to NoMount and the root implementation.
+>
+> As a result, `PROCESS_ON_DENYLIST` is never reported and `FORCE_DENYLIST_UNMOUNT` is a no-op. On KernelSU, the `kernel_umount` feature is kept disabled so KernelSU does not perform per-process mount hiding (which leaves mount ID gaps); NoMount handles hiding without mounts. On APatch, its own exclude handling applies; on Magisk, DenyList is not enforced by this module.
+>
+> The ptracer detaches from `init` shortly after the supported Zygotes are injected and the monitor then exits, so it does not stay as a permanent tracer or process. The WebUI Actions tab was removed because there is no monitor left to control. Zygisk will not be re-injected after a Zygote restart until you reboot.
+
 ReZygisk is a fork of Zygisk Next, a standalone implementation of Zygisk, providing Zygisk API support for KernelSU, APatch and Magisk.
 
 The codebase has been rewritten to C entirely, bringing not only a much cleaner codebase that is easier to follow, but also a lighter binaries that are also faster. Custom linkers also have been introduced to future-proof ReZygisk against future detections, not using system linker at all in normal circunstances, defeating any linker-based detection.

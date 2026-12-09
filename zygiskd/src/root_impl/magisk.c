@@ -70,24 +70,6 @@ bool magisk_uid_granted_root(uid_t uid) {
   return result[0] != '\0';
 }
 
-bool magisk_uid_should_umount(const char *const process) {
-  /* INFO: PROCESS_NAME_MAX_LEN already has a +1 for NULL */
-  char sqlite_cmd[59 + PROCESS_NAME_MAX_LEN];
-  /* INFO: Find if process string starts with any data in "process" column */
-  snprintf(sqlite_cmd, sizeof(sqlite_cmd), "SELECT 1 FROM denylist WHERE \"%s\" LIKE process || '%%' LIMIT 1", process);
-
-  const char *const argv[] = { "magisk", "--sqlite", sqlite_cmd, NULL };
-
-  char result[sizeof("1=1")];
-  if (!exec_command(result, sizeof(result), (const char *)path_to_magisk, argv)) {
-    LOGE("Failed to execute magisk binary: %s", strerror(errno));
-
-    return false;
-  }
-
-  return result[0] != '\0';
-}
-
 bool magisk_uid_is_manager(uid_t uid) {
   const char *const argv[] = { "magisk", "--sqlite", "select value from strings where key=\"requester\" limit 1", NULL };
 

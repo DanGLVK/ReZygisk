@@ -13,7 +13,6 @@ enum rezygiskd_actions {
   RequestCompanionSocket,
   GetModuleDir,
   ZygoteRestart,
-  UpdateMountNamespace,
   RemoveModule
 };
 
@@ -36,11 +35,6 @@ struct rezygisk_info {
   bool running;
 };
 
-enum mount_namespace_state {
-  Clean,
-  Mounted
-};
-
 #define TMP_PATH "/data/adb/rezygisk"
 
 static inline const char *rezygiskd_get_path() {
@@ -49,7 +43,7 @@ static inline const char *rezygiskd_get_path() {
 
 bool rezygiskd_zygote_injected();
 
-uint32_t rezygiskd_get_process_flags(uid_t uid, const char *const process);
+uint32_t rezygiskd_get_process_flags(uid_t uid);
 
 void rezygiskd_get_info(struct rezygisk_info *info);
 
@@ -64,8 +58,6 @@ int rezygiskd_connect_companion(size_t index);
 int rezygiskd_get_module_dir(size_t index);
 
 void rezygiskd_zygote_restart();
-
-bool rezygiskd_update_mns(enum mount_namespace_state nms_state, char *buf, size_t buf_size);
 
 bool rezygiskd_remove_module(size_t index);
 

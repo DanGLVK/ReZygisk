@@ -33,8 +33,6 @@ void get_impl(struct root_impl *uimpl);
 
 bool uid_granted_root(uid_t uid);
 
-bool uid_should_umount(uid_t uid, const char *const process);
-
 uid_t uid_from_pkg(const char *restrict pkg);
 
 bool uid_is_manager(uid_t uid);

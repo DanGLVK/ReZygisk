@@ -7,6 +7,7 @@
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 
@@ -21,6 +22,8 @@
 #define STOPPED_WITH(sig, event) (WIFSTOPPED(sigchld_status) && (sigchld_status >> 8 == ((sig) | ((event) << 8))))
 
 static bool update_status(const char *message);
+static void arm_auto_detach_timer();
+static void disarm_auto_detach_timer();
 
 const char *monitor_stop_reason = NULL;
 
@@ -41,6 +44,14 @@ enum ptracer_tracing_state {
 };
 
 enum ptracer_tracing_state tracing_state = TRACING;
+
+/* INFO: Grace period after the last Zygote injection before we detach from
+           init. It gives the second Zygote (and Tango) time to be seen and
+           injected on devices that start both. */
+#define AUTO_DETACH_DELAY_SEC 10
+
+static bool auto_detached = false;
+static int auto_detach_timer_fd = -1;
 
 struct rezygiskd_status {
   bool supported;
@@ -103,9 +114,9 @@ void monitor_events_stop() {
 }
 
 void monitor_events_loop() {
-  struct epoll_event events[2];
+  struct epoll_event events[3];
   while (monitor_events_running) {
-    int nfds = epoll_wait(monitor_epoll_fd, events, 2, -1);
+    int nfds = epoll_wait(monitor_epoll_fd, events, 3, -1);
     if (nfds == -1 && errno != EINTR) {
       PLOGE("epoll_wait");
 
@@ -230,6 +241,10 @@ void rezygiskd_listener_callback() {
 
     switch (msg->cmd) {
       case START: {
+        auto_detached = false;
+        monitor_stop_reason = NULL;
+        disarm_auto_detach_timer();
+
         if (tracing_state == STOPPING) {
           LOGI("Continue tracing init");
 
@@ -250,6 +265,9 @@ void rezygiskd_listener_callback() {
         if (tracing_state == TRACING) {
           LOGI("Stop tracing requested");
 
+          auto_detached = false;
+          disarm_auto_detach_timer();
+
           tracing_state = STOPPING;
           monitor_stop_reason = "user requested";
 
@@ -261,6 +279,9 @@ void rezygiskd_listener_callback() {
       }
       case EXIT: {
         LOGI("Prepare for exit ...");
+
+        auto_detached = false;
+        disarm_auto_detach_timer();
 
         tracing_state = EXITING;
         monitor_stop_reason = "user requested";
@@ -276,6 +297,8 @@ void rezygiskd_listener_callback() {
 
         struct rezygiskd_status *status = msg->cmd == ZYGOTE64_INJECTED ? &status64 : &status32;
         status->zygote_injected = true;
+
+        if (tracing_state == TRACING) arm_auto_detach_timer();
 
         update_status(NULL);
 
@@ -646,6 +669,16 @@ void sigchld_listener_callback() {
 
           LOGI("Stopped tracing init");
 
+          if (auto_detached) LOGI("Auto-detach: init detached");
+
+          update_status(NULL);
+
+          if (auto_detached) {
+            LOGI("Auto-detach: stopping monitor (pid %d)", getpid());
+
+            monitor_events_stop();
+          }
+
           continue;
         }
 
@@ -827,7 +860,7 @@ static char post_section[1024];
   if (status ## suffix.supported) {                                                  \
     strcat(status_text, ", ReZygisk " # suffix "-bit: ");                            \
                                                                                      \
-    if (tracing_state != TRACING) strcat(status_text, "❌");                         \
+    if (tracing_state != TRACING && !auto_detached) strcat(status_text, "❌");       \
     else if (status ## suffix.zygote_injected && status ## suffix.daemon_running)    \
       strcat(status_text, "✅");                                                     \
     else strcat(status_text, "⚠️");                                                  \
@@ -867,7 +900,7 @@ static bool update_status(const char *message) {
     }
     case STOPPING: [[fallthrough]];
     case STOPPED: {
-      strcat(status_text, "⛔");
+      strcat(status_text, auto_detached ? "💤" : "⛔");
 
       break;
     }
@@ -897,7 +930,7 @@ static bool update_status(const char *message) {
 
     fprintf(json, "  \"monitor\": {\n");
     fprintf(json, "    \"state\": \"%d\"", tracing_state);
-    if (monitor_stop_reason) fprintf(json, ",\n    \"reason\": \"%s\",\n", monitor_stop_reason);
+    if (monitor_stop_reason) fprintf(json, ",\n    \"reason\": \"%s\"\n", monitor_stop_reason);
     else fprintf(json, "\n");
 
     if (status64.supported || status32.supported)
@@ -968,6 +1001,53 @@ static bool update_status(const char *message) {
   return true;
 }
 
+static bool all_known_zygotes_injected() {
+  if (!status64.supported && !status32.supported) return false;
+  if (status64.supported && !status64.zygote_injected) return false;
+  if (status32.supported && !status32.zygote_injected) return false;
+
+  return true;
+}
+
+static void disarm_auto_detach_timer() {
+  if (auto_detach_timer_fd == -1) return;
+
+  struct itimerspec its = { 0 };
+  timerfd_settime(auto_detach_timer_fd, 0, &its, NULL);
+}
+
+static void arm_auto_detach_timer() {
+  if (auto_detach_timer_fd == -1) return;
+
+  struct itimerspec its = { 0 };
+  its.it_value.tv_sec = AUTO_DETACH_DELAY_SEC;
+
+  if (timerfd_settime(auto_detach_timer_fd, 0, &its, NULL) == -1) {
+    PLOGE("timerfd_settime");
+
+    return;
+  }
+
+  LOGI("Auto-detach: timer armed for %d seconds", AUTO_DETACH_DELAY_SEC);
+}
+
+static void auto_detach_timer_callback() {
+  uint64_t expirations = 0;
+  ssize_t ret = read(auto_detach_timer_fd, &expirations, sizeof(expirations));
+  if (ret == -1 && errno != EAGAIN) PLOGE("read timerfd");
+
+  if (tracing_state != TRACING || !all_known_zygotes_injected()) return;
+
+  LOGI("Auto-detach: all known Zygotes injected, detaching from init");
+
+  auto_detached = true;
+  tracing_state = STOPPING;
+  monitor_stop_reason = "auto-detach after injection";
+
+  ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+  update_status(NULL);
+}
+
 static bool prepare_environment() {
   FILE *orig_prop = fopen("/data/adb/modules/rezygisk/module.prop", "r");
   if (orig_prop == NULL) {
@@ -998,7 +1078,7 @@ static bool prepare_environment() {
 }
 
 void init_monitor() {
-  LOGI("ReZygisk %s", ZKSU_VERSION);
+  LOGI("ReZygisk %s monitor starting (pid %d)", ZKSU_VERSION, getpid());
 
   if (!prepare_environment()) exit(1);
 
@@ -1027,12 +1107,29 @@ void init_monitor() {
 
   monitor_events_register_event(sigchld_listener_callback, sigchld_signal_fd, EPOLLIN | EPOLLET);
 
+  auto_detach_timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+  if (auto_detach_timer_fd == -1) {
+    PLOGE("timerfd_create");
+  } else if (!monitor_events_register_event(auto_detach_timer_callback, auto_detach_timer_fd, EPOLLIN | EPOLLET)) {
+    LOGE("failed to register auto-detach timer");
+
+    close(auto_detach_timer_fd);
+    auto_detach_timer_fd = -1;
+  }
+
   monitor_events_loop();
+
+  LOGI("Monitor event loop stopped%s%s", monitor_stop_reason ? ", reason: " : "", monitor_stop_reason ? monitor_stop_reason : "");
 
   /* INFO: Once it stops the loop, we cannot access the epool data, so we
              either manually call the stops or save to a structure. */
   rezygiskd_listener_stop();
   sigchld_listener_stop();
+
+  if (auto_detach_timer_fd != -1) {
+    close(auto_detach_timer_fd);
+    auto_detach_timer_fd = -1;
+  }
 
   if (status64.daemon_info) free(status64.daemon_info);
   if (status64.daemon_error_info) free(status64.daemon_error_info);
@@ -1055,7 +1152,7 @@ void init_monitor() {
     free((void *)environment_information32.modules);
   }
 
-  LOGI("Terminating ReZygisk monitor");
+  LOGI("ReZygisk monitor %d shut down", getpid());
 }
 
 int send_control_command(enum rezygiskd_command cmd) {
