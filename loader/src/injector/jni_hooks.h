@@ -575,8 +575,6 @@ static void do_hook_zygote(JNIEnv *env) {
 
     break;
   }
-
-  jni_hook_list_add(clz, hooks, hooks_count);
 }
 
 /*
@@ -688,12 +686,10 @@ static void do_hook_command_buffer(JNIEnv *env) {
 
   hook_jni_methods(env, clz, candidates, 4);
 
-  JNINativeMethod hooked[4];
-  int hooked_count = 0;
-
+  /* hook_jni_methods() replaces fnPtr with the original entry point (or NULL), and it has
+     already stashed the ART page for the cleanup path. */
   if (candidates[0].fnPtr) {
     zygote_args_next_arg_orig = (jstring (*)(JNIEnv *, jclass, jlong)) candidates[0].fnPtr;
-    hooked[hooked_count++] = candidates[0];
   } else {
     LOGW("Zygote arg scrub: nativeNextArg is unavailable");
   }
@@ -701,21 +697,18 @@ static void do_hook_command_buffer(JNIEnv *env) {
   if (candidates[1].fnPtr) {
     zygote_args_fork_repeatedly_orig =
       (jboolean (*)(JNIEnv *, jclass, jlong, jint, jint, jint, jstring)) candidates[1].fnPtr;
-    hooked[hooked_count++] = candidates[1];
   } else {
     LOGW("Zygote arg scrub: nativeForkRepeatedly is unavailable");
   }
 
   if (candidates[2].fnPtr) {
     zygote_args_get_count_orig = (jint (*)(JNIEnv *, jclass, jlong)) candidates[2].fnPtr;
-    hooked[hooked_count++] = candidates[2];
   } else {
     LOGW("Zygote arg scrub: nativeGetCount is unavailable");
   }
 
   if (candidates[3].fnPtr) {
     zygote_args_free_buffer_orig = (void (*)(JNIEnv *, jclass, jlong)) candidates[3].fnPtr;
-    hooked[hooked_count++] = candidates[3];
   }
 
   LOGI("Zygote arg scrub: hooks nextArg=%s forkRepeatedly=%s getCount=%s freeBuffer=%s",
@@ -723,10 +716,6 @@ static void do_hook_command_buffer(JNIEnv *env) {
        candidates[1].fnPtr ? "on" : "off",
        candidates[2].fnPtr ? "on" : "off",
        candidates[3].fnPtr ? "on" : "off");
-
-  if (hooked_count == 0) return;
-
-  jni_hook_list_add(clz, hooked, hooked_count);
 }
 
 #endif /* JNI_HOOKS_H */
