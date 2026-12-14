@@ -39,8 +39,10 @@ void rz_zygote_args_init(JNIEnv *env);
  * Stash one complete argument returned by ZygoteCommandBuffer.nativeNextArg().
  *
  * The string is kept as a JNI global reference so it stays reachable until the command is
- * finished.  The stash is thread-local and bounded by ZYGOTE_ARGS_MAX; overflow is logged
- * once and later arguments are simply not stashed.
+ * finished.  The stash is per thread and bounded by ZYGOTE_ARGS_MAX; overflow is logged
+ * once and later arguments are simply not stashed.  It rides a pthread key with a NULL
+ * destructor rather than `__thread`, so nothing in it points into this library after it is
+ * unmapped (see zygote_args.c).
  */
 void rz_zygote_args_stash(JNIEnv *env, jstring arg);
 

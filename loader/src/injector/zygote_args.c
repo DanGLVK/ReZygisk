@@ -1,6 +1,8 @@
 #include <jni.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -62,29 +64,68 @@ static unsigned zeroed_strings = 0;
  * The stash is per thread because command parsing is, and because a zygote forks with
  * whatever the parsing thread holds.  Each entry is a global reference so the String stays
  * reachable (and cannot be collected) until the command is finished.
+ *
+ * It is deliberately NOT a `__thread` variable.  The NDK compiles thread locals with
+ * emulated TLS, which registers a pthread key whose destructor is compiler-rt code inside
+ * this library.  This library is unmapped after specialization, so that key would outlive
+ * the code it points at: a dangling destructor in Bionic's key table (reportable by
+ * runtime probes and a crash for any thread that exits afterwards).  A pthread key with a
+ * NULL destructor gives the same per-thread isolation and stays inert once we are gone.
  */
-static __thread jstring zygote_args[ZYGOTE_ARGS_MAX];
-static __thread int zygote_arg_count = 0;
-/* Set while we are inside a forked child; see rz_zygote_args_set_child(). */
-static __thread bool zygote_args_is_child = false;
-/* Set while the command being parsed is a fork command; only those are scrubbed. */
-static __thread bool zygote_args_fork_command = false;
+struct zygote_args_state {
+  jstring args[ZYGOTE_ARGS_MAX];
+  int count;
+  bool is_child;
+  bool fork_command;
+};
 
-void rz_zygote_args_begin_fork(void) { zygote_args_fork_command = true; }
+static pthread_key_t zygote_args_key;
+static pthread_once_t zygote_args_key_once = PTHREAD_ONCE_INIT;
+static bool zygote_args_key_ready = false;
+/* Used only if the key cannot be created, so the hooks keep working on one shared state. */
+static struct zygote_args_state zygote_args_fallback;
 
-void rz_zygote_args_set_child(bool child) { zygote_args_is_child = child; }
+static void zygote_args_create_key(void) {
+  zygote_args_key_ready = pthread_key_create(&zygote_args_key, NULL) == 0;
+}
+
+static struct zygote_args_state *zygote_args_state(void) {
+  pthread_once(&zygote_args_key_once, zygote_args_create_key);
+
+  if (!zygote_args_key_ready) return &zygote_args_fallback;
+
+  struct zygote_args_state *state = (struct zygote_args_state *)pthread_getspecific(zygote_args_key);
+  if (state) return state;
+
+  state = (struct zygote_args_state *)calloc(1, sizeof(struct zygote_args_state));
+  if (!state) return &zygote_args_fallback;
+
+  if (pthread_setspecific(zygote_args_key, state) != 0) {
+    free(state);
+
+    return &zygote_args_fallback;
+  }
+
+  return state;
+}
+
+void rz_zygote_args_begin_fork(void) { zygote_args_state()->fork_command = true; }
+
+void rz_zygote_args_set_child(bool child) { zygote_args_state()->is_child = child; }
 
 void rz_zygote_args_finish_command(JNIEnv *env) {
   if (!env) return;
 
-  if (!zygote_args_is_child && zygote_args_fork_command) {
+  struct zygote_args_state *state = zygote_args_state();
+
+  if (!state->is_child && state->fork_command) {
     rz_zygote_args_scrub(env);
   } else {
     /* Child, or a non-fork command whose values are still read after the buffer closes. */
     rz_zygote_args_clear(env);
   }
 
-  zygote_args_fork_command = false;
+  state->fork_command = false;
 }
 
 /*
@@ -257,10 +298,12 @@ void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
 void rz_zygote_args_stash(JNIEnv *env, jstring arg) {
   if (!env || !arg) return;
 
-  /* Nothing to scrub, or a forked child (its copy is private and still in use). */
-  if (!scrub_ready || zygote_args_is_child) return;
+  struct zygote_args_state *state = zygote_args_state();
 
-  if (zygote_arg_count >= ZYGOTE_ARGS_MAX) {
+  /* Nothing to scrub, or a forked child (its copy is private and still in use). */
+  if (!scrub_ready || state->is_child) return;
+
+  if (state->count >= ZYGOTE_ARGS_MAX) {
     if (!stash_overflow_logged) {
       stash_overflow_logged = true;
       LOGW("Zygote arg scrub: argument stash is full, skipping the rest");
@@ -281,7 +324,7 @@ void rz_zygote_args_stash(JNIEnv *env, jstring arg) {
     LOGI("Zygote arg scrub: nativeNextArg captured its first argument (pid=%d)", (int)getpid());
   }
 
-  zygote_args[zygote_arg_count++] = global;
+  state->args[state->count++] = global;
 }
 
 /*
@@ -293,13 +336,14 @@ void rz_zygote_args_stash(JNIEnv *env, jstring arg) {
 void rz_zygote_args_scrub(JNIEnv *env) {
   if (!env) return;
 
-  const int count = zygote_arg_count;
+  struct zygote_args_state *state = zygote_args_state();
+  const int count = state->count;
 
   if (count > 0 && string_count_field) {
     for (int i = 0; i < count; i++) {
-      rz_zygote_args_scrub_string(env, zygote_args[i]);
-      (*env)->DeleteGlobalRef(env, zygote_args[i]);
-      zygote_args[i] = NULL;
+      rz_zygote_args_scrub_string(env, state->args[i]);
+      (*env)->DeleteGlobalRef(env, state->args[i]);
+      state->args[i] = NULL;
     }
 
     scrub_events++;
@@ -318,22 +362,24 @@ void rz_zygote_args_scrub(JNIEnv *env) {
     }
 
     for (int i = 0; i < count; i++) {
-      (*env)->DeleteGlobalRef(env, zygote_args[i]);
-      zygote_args[i] = NULL;
+      (*env)->DeleteGlobalRef(env, state->args[i]);
+      state->args[i] = NULL;
     }
   }
 
-  zygote_arg_count = 0;
+  state->count = 0;
 }
 
 /* Drop the stashed references without touching the strings; used in children and on close. */
 void rz_zygote_args_clear(JNIEnv *env) {
   if (!env) return;
 
-  for (int i = 0; i < zygote_arg_count; i++) {
-    (*env)->DeleteGlobalRef(env, zygote_args[i]);
-    zygote_args[i] = NULL;
+  struct zygote_args_state *state = zygote_args_state();
+
+  for (int i = 0; i < state->count; i++) {
+    (*env)->DeleteGlobalRef(env, state->args[i]);
+    state->args[i] = NULL;
   }
 
-  zygote_arg_count = 0;
+  state->count = 0;
 }
