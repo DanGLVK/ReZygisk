@@ -109,6 +109,18 @@ static struct zygote_args_state *zygote_args_state(void) {
   return state;
 }
 
+static void zygote_args_release_state(void) {
+  if (!zygote_args_key_ready) return;
+
+  struct zygote_args_state *state =
+    (struct zygote_args_state *)pthread_getspecific(zygote_args_key);
+
+  if (state) {
+    pthread_setspecific(zygote_args_key, NULL);
+    free(state);
+  }
+}
+
 void rz_zygote_args_begin_fork(void) { zygote_args_state()->fork_command = true; }
 
 void rz_zygote_args_set_child(bool child) { zygote_args_state()->is_child = child; }
@@ -126,6 +138,23 @@ void rz_zygote_args_finish_command(JNIEnv *env) {
   }
 
   state->fork_command = false;
+  zygote_args_release_state();
+}
+
+void rz_zygote_args_uninit(void) {
+  if (!zygote_args_key_ready) return;
+
+  struct zygote_args_state *state =
+    (struct zygote_args_state *)pthread_getspecific(zygote_args_key);
+
+  if (state) {
+    pthread_setspecific(zygote_args_key, NULL);
+    free(state);
+  }
+
+  if (pthread_key_delete(zygote_args_key) == 0) {
+    zygote_args_key_ready = false;
+  }
 }
 
 /*

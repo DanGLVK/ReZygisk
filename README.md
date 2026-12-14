@@ -46,7 +46,7 @@ The launched process keeps its own copy from `fork()`, so startup is unchanged.
 ### See also: Duck Detector
 
 - **Zygisk -> init/zygote ptrace (I/O)** observes the tracer on `init` and the parent Zygote; after auto-detach there is no traced target to calibrate against. The app's own `TracerPid` is unaffected.
-- **Zygisk -> pthread_key destructor residue** used to fire because the cleaner's per-thread stash was a `__thread` variable: the NDK compiles thread locals as emulated TLS, which registers a pthread key whose destructor is compiler-rt code inside `libzygisk`. Every child inherits that key, and the library is unmapped after specialization, so the slot stayed active while its destructor pointed at freed code. The stash now rides a pthread key with a NULL destructor, which leaves no code pointer behind.
+- **Zygisk -> pthread_key destructor residue** used to fire because the cleaner's per-thread stash was a `__thread` variable: the NDK compiles thread locals as emulated TLS, which registers a pthread key whose destructor is compiler-rt code inside `libzygisk`. Every child inherits that key, and the library is unmapped after specialization, so the slot stayed active while its destructor pointed at freed code. The stash now rides a pthread key with a NULL destructor, releases its allocated state after each command, and deletes the key during child cleanup, so no code pointer or live stash remains.
 - **Zygote heap residue -> startup argument matching** reads the inherited argument strings; it now reports `Startup argument strings: 0` (Inconclusive) instead of naming the KernelSU manager package.
 
 ## Dependencies

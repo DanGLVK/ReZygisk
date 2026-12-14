@@ -73,6 +73,13 @@ void rz_zygote_args_set_child(bool child);
 void rz_zygote_args_finish_command(JNIEnv *env);
 
 /*
+ * Remove the pthread key and release the current thread's stash before the library is
+ * unmapped.  Call this only during process cleanup after all argument references are clear.
+ * The key has a NULL destructor, so it remains inert but is also deleted explicitly.
+ */
+void rz_zygote_args_uninit(void);
+
+/*
  * Zero the stashed argument values and drop the references.
  *
  * Only the parent zygote calls this.  The write goes through GetStringCritical(), which

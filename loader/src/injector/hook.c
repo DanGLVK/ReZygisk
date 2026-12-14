@@ -1434,10 +1434,11 @@ static void rz_cleanup(struct zygisk_context *ctx) {
 
   /* Do not drop the argument stash here: in the parent it is needed until the next
      getCount()/freeNativeBuffer(), which run outside the fork critical region.  Children
-     clear their copy in the post hooks. */
+     clear their copy in the post hooks, then remove the pthread key before unmapping. */
 
   if (!is_zygote_child(ctx)) return;
 
+  rz_zygote_args_uninit();
   should_unmap_zygisk = true;
 
   /* INFO: Restore all ART pages that were stashed by ReZygisk before restoring the JNI hooks. */
