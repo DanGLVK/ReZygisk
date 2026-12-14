@@ -154,6 +154,10 @@ void rz_zygote_args_uninit(void) {
 
   if (pthread_key_delete(zygote_args_key) == 0) {
     zygote_args_key_ready = false;
+    /* Re-arm the once control with the key: a process that keeps running (the unmap can
+       be aborted after this point) would otherwise fall back to the shared state forever,
+       because pthread_once() never calls the creator again. */
+    zygote_args_key_once = PTHREAD_ONCE_INIT;
   }
 }
 
@@ -325,12 +329,12 @@ void rz_zygote_args_scrub_string(JNIEnv *env, jstring arg) {
  * been collected in between.
  */
 void rz_zygote_args_stash(JNIEnv *env, jstring arg) {
-  if (!env || !arg) return;
+  if (!env || !arg || !scrub_ready) return;
 
   struct zygote_args_state *state = zygote_args_state();
 
-  /* Nothing to scrub, or a forked child (its copy is private and still in use). */
-  if (!scrub_ready || state->is_child) return;
+  /* A forked child keeps its own private copy of the arguments; it never scrubs. */
+  if (state->is_child) return;
 
   if (state->count >= ZYGOTE_ARGS_MAX) {
     if (!stash_overflow_logged) {
