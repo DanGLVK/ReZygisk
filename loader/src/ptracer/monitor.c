@@ -538,6 +538,7 @@ static bool ensure_daemon_created(bool is_64bit) {
                                                                       \
       tracing_state = STOPPING;                                       \
       monitor_stop_reason = "Zygote crashed";                         \
+      update_status(NULL);                                            \
       ptrace(PTRACE_INTERRUPT, 1, 0, 0);                              \
                                                                       \
       break;                                                          \
@@ -548,6 +549,7 @@ static bool ensure_daemon_created(bool is_64bit) {
                                                                       \
       tracing_state = STOPPING;                                       \
       monitor_stop_reason = "ReZygiskd not running";                  \
+      update_status(NULL);                                            \
       ptrace(PTRACE_INTERRUPT, 1, 0, 0);                              \
                                                                       \
       break;                                                          \
@@ -564,6 +566,7 @@ static bool ensure_daemon_created(bool is_64bit) {
                                                                    \
       tracing_state = STOPPING;                                    \
       monitor_stop_reason = "Zygote crashed";                      \
+      update_status(NULL);                                         \
       ptrace(PTRACE_INTERRUPT, 1, 0, 0);                           \
                                                                    \
       break;                                                       \
@@ -574,6 +577,7 @@ static bool ensure_daemon_created(bool is_64bit) {
                                                                    \
       tracing_state = STOPPING;                                    \
       monitor_stop_reason = "ReZygiskd not running";               \
+      update_status(NULL);                                         \
       ptrace(PTRACE_INTERRUPT, 1, 0, 0);                           \
                                                                    \
       break;                                                       \
@@ -863,24 +867,25 @@ void sigchld_listener_stop() {
 static char pre_section[1024];
 static char post_section[1024];
 
-#define WRITE_STATUS_ABI(suffix)                                                     \
-  if (status ## suffix.supported) {                                                  \
-    strcat(status_text, ", ReZygisk " # suffix "-bit: ");                            \
-                                                                                     \
-    if (tracing_state != TRACING && !auto_detached) strcat(status_text, "❌");       \
-    else if (status ## suffix.zygote_injected && status ## suffix.daemon_running)    \
-      strcat(status_text, "✅");                                                     \
-    else strcat(status_text, "⚠️");                                                  \
-                                                                                     \
-    if (!status ## suffix.daemon_running) {                                          \
-      if (status ## suffix.daemon_error_info) {                                      \
-        strcat(status_text, "(ReZygiskd: ");                                         \
-        strcat(status_text, status ## suffix.daemon_error_info);                     \
-        strcat(status_text, ")");                                                    \
-      } else {                                                                       \
-        strcat(status_text, "(ReZygiskd: not running)");                             \
-      }                                                                              \
-    }                                                                                \
+#define WRITE_STATUS_ABI(suffix)                                                         \
+  if (status ## suffix.supported) {                                                      \
+    strlcat(status_text, ", ReZygisk " # suffix "-bit: ", sizeof(status_text));          \
+                                                                                         \
+    if (tracing_state != TRACING && !auto_detached)                                      \
+      strlcat(status_text, "❌", sizeof(status_text));                                   \
+    else if (status ## suffix.zygote_injected && status ## suffix.daemon_running)        \
+      strlcat(status_text, "✅", sizeof(status_text));                                   \
+    else strlcat(status_text, "⚠️", sizeof(status_text));                                \
+                                                                                         \
+    if (!status ## suffix.daemon_running) {                                              \
+      if (status ## suffix.daemon_error_info) {                                          \
+        strlcat(status_text, "(ReZygiskd: ", sizeof(status_text));                       \
+        strlcat(status_text, status ## suffix.daemon_error_info, sizeof(status_text));   \
+        strlcat(status_text, ")", sizeof(status_text));                                  \
+      } else {                                                                           \
+        strlcat(status_text, "(ReZygiskd: not running)", sizeof(status_text));           \
+      }                                                                                  \
+    }                                                                                    \
   }
 
 static bool update_status(const char *message) {
@@ -901,18 +906,18 @@ static bool update_status(const char *message) {
   char status_text[256] = "Monitor: ";
   switch (tracing_state) {
     case TRACING: {
-      strcat(status_text, "✅");
+      strlcat(status_text, "✅", sizeof(status_text));
 
       break;
     }
     case STOPPING: [[fallthrough]];
     case STOPPED: {
-      strcat(status_text, auto_detached ? "💤" : "⛔");
+      strlcat(status_text, auto_detached ? "💤" : "⛔", sizeof(status_text));
 
       break;
     }
     case EXITING: {
-      strcat(status_text, "❌");
+      strlcat(status_text, "❌", sizeof(status_text));
 
       break;
     }
@@ -1078,15 +1083,15 @@ static bool prepare_environment() {
   char line[1024];
   while (fgets(line, sizeof(line), orig_prop) != NULL) {
     if (strncmp(line, "description=", strlen("description=")) == 0) {
-      strcat(pre_section, "description=");
-      strcat(post_section, line + strlen("description="));
+      strlcat(pre_section, "description=", sizeof(pre_section));
+      strlcat(post_section, line + strlen("description="), sizeof(post_section));
       after_description = true;
 
       continue;
     }
 
-    if (after_description) strcat(post_section, line);
-    else strcat(pre_section, line);
+    if (after_description) strlcat(post_section, line, sizeof(post_section));
+    else strlcat(pre_section, line, sizeof(pre_section));
   }
 
   fclose(orig_prop);
