@@ -495,6 +495,8 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods, in
 
 /* INFO: JNI method hook definitions */
 #include "jni_hooks.h"
+/* INFO: Command buffer scrub hooks, kept out of the generated jni_hooks.h. */
+#include "jni_hooks_command_buffer.h"
 
 /* INFO: Sync non-ReZygisk ART mutations into backup so forked children/USAPs inherit
            an up-to-date page. */

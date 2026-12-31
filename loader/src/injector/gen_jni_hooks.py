@@ -368,7 +368,9 @@ static void do_hook_zygote(JNIEnv *env) {
     break;
   }
 
-  jni_hook_list_add(clz, hooks, hooks_count);
+  /* INFO: This fork does not record the hooked methods here: hook_jni_methods() already
+             stashes the ART page it patches, and the unloader restores every stashed page
+             wholesale.  jni_hook_list_add() no longer exists in this tree. */
 }
 
 #endif /* JNI_HOOKS_H */
